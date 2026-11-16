@@ -1,0 +1,106 @@
+using Microsoft.EntityFrameworkCore;
+
+namespace Jetty3.Api.Data;
+
+/// <summary>The whole app works on one shared JSON document (gates, org chart, WEFS, schedule, risks, …).
+/// It is stored as a single row; every save is versioned and the previous version is kept in StateHistory.</summary>
+public class AppState
+{
+    public int Id { get; set; } = 1;
+    public string Json { get; set; } = "{}";
+    /// <summary>Application version number the client sends back on save (optimistic concurrency).</summary>
+    public int Version { get; set; } = 1;
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    public string UpdatedBy { get; set; } = "";
+    /// <summary>SQL Server rowversion — guards against two saves racing inside the same millisecond.</summary>
+    public byte[] RowVersion { get; set; } = Array.Empty<byte>();
+}
+
+public class StateHistory
+{
+    public long Id { get; set; }
+    public int Version { get; set; }
+    public string Json { get; set; } = "{}";
+    public DateTime UpdatedAt { get; set; }
+    public string UpdatedBy { get; set; } = "";
+}
+
+public static class Roles
+{
+    public const string Owner = "owner", Editor = "editor", Viewer = "viewer";
+}
+
+/// <summary>People with explicit access. NLNG staff (single sign-on) not listed here are view-only.
+/// Partner/contractor accounts are local users with a password hash.</summary>
+public class AppUser
+{
+    public string Email { get; set; } = "";          // lower-case, primary key
+    public string DisplayName { get; set; } = "";
+    public string Role { get; set; } = Roles.Editor;  // owner | editor | viewer
+    public bool IsLocal { get; set; }
+    public string? PasswordHash { get; set; }
+    public int FailedLogins { get; set; }
+    public DateTime? LockedUntil { get; set; }
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public string CreatedBy { get; set; } = "";
+}
+
+public class StoredFile
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string FileName { get; set; } = "";
+    public string ContentType { get; set; } = "application/octet-stream";
+    public long Size { get; set; }
+    public byte[] Data { get; set; } = Array.Empty<byte>();
+    public DateTime UploadedAt { get; set; } = DateTime.UtcNow;
+    public string UploadedBy { get; set; } = "";
+}
+
+public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(options)
+{
+    public DbSet<AppState> States => Set<AppState>();
+    public DbSet<StateHistory> History => Set<StateHistory>();
+    public DbSet<AppUser> Users => Set<AppUser>();
+    public DbSet<StoredFile> Files => Set<StoredFile>();
+
+    protected override void OnModelCreating(ModelBuilder b)
+    {
+        b.Entity<AppState>(e =>
+        {
+            e.ToTable("AppState");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).ValueGeneratedNever();
+            e.Property(x => x.Json).HasColumnType("nvarchar(max)");
+            e.Property(x => x.UpdatedBy).HasMaxLength(256);
+            e.Property(x => x.RowVersion).IsRowVersion();
+        });
+        b.Entity<StateHistory>(e =>
+        {
+            e.ToTable("StateHistory");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Json).HasColumnType("nvarchar(max)");
+            e.Property(x => x.UpdatedBy).HasMaxLength(256);
+            e.HasIndex(x => x.UpdatedAt);
+        });
+        b.Entity<AppUser>(e =>
+        {
+            e.ToTable("AppUsers");
+            e.HasKey(x => x.Email);
+            e.Property(x => x.Email).HasMaxLength(256);
+            e.Property(x => x.DisplayName).HasMaxLength(256);
+            e.Property(x => x.Role).HasMaxLength(16);
+            e.Property(x => x.PasswordHash).HasMaxLength(512);
+            e.Property(x => x.CreatedBy).HasMaxLength(256);
+        });
+        b.Entity<StoredFile>(e =>
+        {
+            e.ToTable("StoredFiles");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).HasMaxLength(64);
+            e.Property(x => x.FileName).HasMaxLength(400);
+            e.Property(x => x.ContentType).HasMaxLength(200);
+            e.Property(x => x.UploadedBy).HasMaxLength(256);
+            e.Property(x => x.Data).HasColumnType("varbinary(max)");
+        });
+    }
+}

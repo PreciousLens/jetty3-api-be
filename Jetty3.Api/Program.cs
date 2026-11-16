@@ -1,0 +1,98 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Threading.RateLimiting;
+using Jetty3.Api.Data;
+using Jetty3.Api.Endpoints;
+using Jetty3.Api.Services;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Identity.Web;
+
+var builder = WebApplication.CreateBuilder(args);
+var cfg = builder.Configuration;
+
+// ---------- database ----------
+builder.Services.AddDbContext<AppDbContext>(o =>
+    o.UseSqlServer(cfg.GetConnectionString("Default") ?? throw new InvalidOperationException("ConnectionStrings:Default is not set"),
+        sql => sql.EnableRetryOnFailure(3)));
+
+// ---------- authentication ----------
+// "Smart" looks at the bearer token: our own tokens (partners, dev) go to "Local", everything else to Entra ID ("Entra").
+var entraEnabled = !string.IsNullOrWhiteSpace(cfg["AzureAd:ClientId"]);
+var devLogin = builder.Environment.IsDevelopment() && cfg.GetValue("Auth:EnableDevLogin", false);
+var localTokens = new LocalTokenService(cfg);
+builder.Services.AddSingleton(localTokens);
+
+var auth = builder.Services.AddAuthentication("Smart");
+auth.AddJwtBearer("Local", o => { o.TokenValidationParameters = localTokens.Validation(); o.MapInboundClaims = false; });
+if (entraEnabled)
+    auth.AddMicrosoftIdentityWebApi(cfg.GetSection("AzureAd"), jwtBearerScheme: "Entra");
+auth.AddPolicyScheme("Smart", "Entra ID or local token", o =>
+{
+    o.ForwardDefaultSelector = ctx =>
+    {
+        var h = ctx.Request.Headers.Authorization.ToString();
+        if (h.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            var t = h["Bearer ".Length..].Trim();
+            var handler = new JwtSecurityTokenHandler();
+            if (handler.CanReadToken(t) && handler.ReadJwtToken(t).Issuer == LocalTokenService.Issuer) return "Local";
+        }
+        return entraEnabled ? "Entra" : "Local";
+    };
+});
+builder.Services.AddAuthorization();
+builder.Services.AddScoped<AccessService>();
+
+// ---------- hardening ----------
+builder.Services.AddRateLimiter(o =>
+{
+    o.RejectionStatusCode = 429;
+    o.AddPolicy("login", ctx => RateLimitPartition.GetFixedWindowLimiter(
+        ctx.Connection.RemoteIpAddress?.ToString() ?? "anon",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
+});
+builder.Services.Configure<ForwardedHeadersOptions>(o =>
+{
+    o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    o.KnownNetworks.Clear(); o.KnownProxies.Clear(); // behind IIS / App Gateway / reverse proxy on the company network
+});
+builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o => o.MultipartBodyLengthLimit = cfg.GetValue("Files:MaxMB", 25) * 1024L * 1024L);
+builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = Math.Max(cfg.GetValue("State:MaxDocumentMB", 25), cfg.GetValue("Files:MaxMB", 25)) * 1024L * 1024L + 1_000_000);
+builder.Services.AddCors(o => o.AddPolicy("dev", p => p.WithOrigins(cfg.GetSection("Cors:Origins").Get<string[]>() ?? Array.Empty<string>()).AllowAnyHeader().AllowAnyMethod()));
+builder.Services.AddHttpClient("cas", c => c.Timeout = TimeSpan.FromSeconds(30));
+builder.Services.AddProblemDetails();
+
+var app = builder.Build();
+
+app.UseForwardedHeaders();
+if (!app.Environment.IsDevelopment()) { app.UseExceptionHandler(); app.UseHsts(); }
+if (cfg.GetValue("Https:Redirect", true)) app.UseHttpsRedirection();
+app.Use(async (ctx, next) =>
+{
+    var h = ctx.Response.Headers;
+    h["X-Content-Type-Options"] = "nosniff";
+    h["X-Frame-Options"] = "DENY";
+    h["Referrer-Policy"] = "strict-origin-when-cross-origin";
+    h["Content-Security-Policy"] = cfg["Security:ContentSecurityPolicy"] ??
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; " +
+        "connect-src 'self' https://login.microsoftonline.com; frame-src https://login.microsoftonline.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+    await next();
+});
+app.UseCors("dev");
+app.UseDefaultFiles();
+app.UseStaticFiles();     // the React build lives in wwwroot
+app.UseRateLimiter();
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/healthz", async (AppDbContext db) => await db.Database.CanConnectAsync() ? Results.Ok("ok") : Results.Problem("database unreachable")).AllowAnonymous();
+app.MapAuthEndpoints(devLogin);
+app.MapStateEndpoints();
+app.MapUserEndpoints();
+app.MapFileEndpoints();
+app.MapFallback("/api/{**rest}", () => Results.NotFound());
+app.MapFallbackToFile("index.html");   // client-side routes → React
+
+await Seeder.RunAsync(app.Services);
+app.Run();

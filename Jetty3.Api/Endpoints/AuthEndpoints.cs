@@ -23,6 +23,7 @@ public static class AuthEndpoints
             var scope = cfg["Spa:ApiScope"] ?? (string.IsNullOrEmpty(apiClient) ? null : $"api://{apiClient}/access_as_user");
             var authMode = !string.IsNullOrWhiteSpace(casId) && !string.IsNullOrWhiteSpace(casBase) ? "cas"
                 : (devLoginEnabled && string.IsNullOrEmpty(entraId) ? "dev" : "entra");
+            var casService = cfg["Cas:ServiceUrl"];
             return Results.Ok(new
             {
                 authMode,
@@ -31,6 +32,8 @@ public static class AuthEndpoints
                 apiScope = scope,
                 casBaseUrl = authMode == "cas" ? casBase : null,
                 casAppName = cfg["Cas:AppName"],
+                // Registered CAS callback (must match the app’s webhook/service URL exactly).
+                casServiceUrl = authMode == "cas" && !string.IsNullOrWhiteSpace(casService) ? casService : null,
                 localLogin = cfg.GetValue("Auth:EnablePartnerLogin", true),
                 appName = cfg["App:Name"] ?? "Jetty 3 Start-Up",
                 // Dev-only escape hatch when CAS is also configured (hold Shift+click or ?dev=1).

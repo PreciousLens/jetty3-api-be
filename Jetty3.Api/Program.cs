@@ -92,7 +92,8 @@ builder.Services.AddProblemDetails();
 var app = builder.Build();
 
 app.UseForwardedHeaders();
-if (app.Environment.IsDevelopment())
+var swaggerEnabled = app.Environment.IsDevelopment() || cfg.GetValue("Swagger:Enabled", false);
+if (swaggerEnabled)
 {
     app.UseSwagger();
     app.UseSwaggerUI(o =>
@@ -101,7 +102,7 @@ if (app.Environment.IsDevelopment())
         o.DocumentTitle = "Jetty 3 API";
     });
 }
-else
+if (!app.Environment.IsDevelopment())
 {
     app.UseExceptionHandler();
     app.UseHsts();
@@ -119,19 +120,28 @@ app.Use(async (ctx, next) =>
     await next();
 });
 app.UseCors("dev");
-app.UseDefaultFiles();
-app.UseStaticFiles();     // the React build lives in wwwroot
+var webRoot = Path.Combine(app.Environment.ContentRootPath, "wwwroot");
+var serveSpa = Directory.Exists(webRoot);
+if (serveSpa)
+{
+    app.UseDefaultFiles();
+    app.UseStaticFiles(); // React build lives in wwwroot when present
+}
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapGet("/healthz", async (AppDbContext db) => await db.Database.CanConnectAsync() ? Results.Ok("ok") : Results.Problem("database unreachable")).AllowAnonymous();
+app.MapGet("/", () => swaggerEnabled
+    ? Results.Redirect("/swagger")
+    : Results.Ok(new { app = cfg["App:Name"] ?? "Jetty 3 Start-Up", health = "/healthz" })).AllowAnonymous();
 app.MapAuthEndpoints(devLogin);
 app.MapStateEndpoints();
 app.MapUserEndpoints();
 app.MapFileEndpoints();
 app.MapFallback("/api/{**rest}", () => Results.NotFound());
-app.MapFallbackToFile("index.html");   // client-side routes → React
+if (serveSpa)
+    app.MapFallbackToFile("index.html"); // client-side routes → React
 
 await Seeder.RunAsync(app.Services);
 app.Run();

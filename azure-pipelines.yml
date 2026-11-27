@@ -45,11 +45,3 @@ steps:
     PathtoPublish: '$(Build.ArtifactStagingDirectory)/publish'
     ArtifactName: '$(artifactName)'
     publishLocation: 'Container'
-
-- task: AzureWebApp@1
-  displayName: 'Deploy to Azure Web App'
-  inputs:
-    azureSubscription: 'nlng-dev-hackathon-01 (dbc515a9-dced-4046-ad30-8e6c17ed51ba)'
-    appType: 'webApp'
-    appName: 'nlngjetty-api-dev-01'
-    package: '$(Build.ArtifactStagingDirectory)/publish/*.zip'

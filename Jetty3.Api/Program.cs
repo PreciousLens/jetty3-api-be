@@ -7,9 +7,35 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Identity.Web;
+using Microsoft.OpenApi;
 
 var builder = WebApplication.CreateBuilder(args);
 var cfg = builder.Configuration;
+
+// ---------- OpenAPI / Swagger (Development) ----------
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen(o =>
+{
+    o.SwaggerDoc("v1", new OpenApiInfo
+    {
+        Title = "Jetty 3 Start-Up API",
+        Version = "v1",
+        Description = "Backend API for Jetty 3 Start-Up (auth, state, users, files)."
+    });
+    o.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Description = "Paste a JWT from /api/auth/local, /api/auth/cas, or /api/auth/dev. Swagger sends it as Authorization: Bearer {token}.",
+        Name = "Authorization",
+        In = ParameterLocation.Header,
+        Type = SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "JWT"
+    });
+    o.AddSecurityRequirement(document => new OpenApiSecurityRequirement
+    {
+        [new OpenApiSecuritySchemeReference("Bearer", document)] = []
+    });
+});
 
 // ---------- database ----------
 builder.Services.AddDbContext<AppDbContext>(o =>
@@ -55,7 +81,7 @@ builder.Services.AddRateLimiter(o =>
 builder.Services.Configure<ForwardedHeadersOptions>(o =>
 {
     o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
-    o.KnownNetworks.Clear(); o.KnownProxies.Clear(); // behind IIS / App Gateway / reverse proxy on the company network
+    o.KnownIPNetworks.Clear(); o.KnownProxies.Clear(); // behind IIS / App Gateway / reverse proxy on the company network
 });
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o => o.MultipartBodyLengthLimit = cfg.GetValue("Files:MaxMB", 25) * 1024L * 1024L);
 builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = Math.Max(cfg.GetValue("State:MaxDocumentMB", 25), cfg.GetValue("Files:MaxMB", 25)) * 1024L * 1024L + 1_000_000);
@@ -66,7 +92,20 @@ builder.Services.AddProblemDetails();
 var app = builder.Build();
 
 app.UseForwardedHeaders();
-if (!app.Environment.IsDevelopment()) { app.UseExceptionHandler(); app.UseHsts(); }
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI(o =>
+    {
+        o.SwaggerEndpoint("/swagger/v1/swagger.json", "Jetty 3 API v1");
+        o.DocumentTitle = "Jetty 3 API";
+    });
+}
+else
+{
+    app.UseExceptionHandler();
+    app.UseHsts();
+}
 if (cfg.GetValue("Https:Redirect", true)) app.UseHttpsRedirection();
 app.Use(async (ctx, next) =>
 {

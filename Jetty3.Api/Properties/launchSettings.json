@@ -2,7 +2,8 @@
   "profiles": {
     "Jetty3.Api": {
       "commandName": "Project",
-      "launchBrowser": false,
+      "launchBrowser": true,
+      "launchUrl": "swagger",
       "applicationUrl": "http://localhost:5050",
       "environmentVariables": { "ASPNETCORE_ENVIRONMENT": "Development" }
     }

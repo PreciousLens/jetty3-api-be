@@ -35,7 +35,7 @@ public static class AuthEndpoints
                 // Registered CAS callback (must match the app’s webhook/service URL exactly).
                 casServiceUrl = authMode == "cas" && !string.IsNullOrWhiteSpace(casService) ? casService : null,
                 localLogin = cfg.GetValue("Auth:EnablePartnerLogin", true),
-                appName = cfg["App:Name"] ?? "Jetty 3 Start-Up",
+                appName = cfg["App:Name"] ?? "T7 Commissioning & Start-Up",
                 // Dev-only escape hatch when CAS is also configured (hold Shift+click or ?dev=1).
                 allowDevLogin = devLoginEnabled,
             });

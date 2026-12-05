@@ -18,9 +18,9 @@ builder.Services.AddSwaggerGen(o =>
 {
     o.SwaggerDoc("v1", new OpenApiInfo
     {
-        Title = "Jetty 3 Start-Up API",
+        Title = "T7 Commissioning & Start-Up API",
         Version = "v1",
-        Description = "Backend API for Jetty 3 Start-Up (auth, state, users, files)."
+        Description = "Backend API for T7 Commissioning & Start-Up (auth, state, users, files)."
     });
     o.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
     {
@@ -98,8 +98,8 @@ if (swaggerEnabled)
     app.UseSwagger();
     app.UseSwaggerUI(o =>
     {
-        o.SwaggerEndpoint("/swagger/v1/swagger.json", "Jetty 3 API v1");
-        o.DocumentTitle = "Jetty 3 API";
+        o.SwaggerEndpoint("/swagger/v1/swagger.json", "T7 Commissioning & Start-Up API v1");
+        o.DocumentTitle = "T7 Commissioning & Start-Up API";
     });
 }
 if (!app.Environment.IsDevelopment())
@@ -134,11 +134,12 @@ app.UseAuthorization();
 app.MapGet("/healthz", async (AppDbContext db) => await db.Database.CanConnectAsync() ? Results.Ok("ok") : Results.Problem("database unreachable")).AllowAnonymous();
 app.MapGet("/", () => swaggerEnabled
     ? Results.Redirect("/swagger")
-    : Results.Ok(new { app = cfg["App:Name"] ?? "Jetty 3 Start-Up", health = "/healthz" })).AllowAnonymous();
+    : Results.Ok(new { app = cfg["App:Name"] ?? "T7 Commissioning & Start-Up", health = "/healthz" })).AllowAnonymous();
 app.MapAuthEndpoints(devLogin);
 app.MapStateEndpoints();
 app.MapUserEndpoints();
 app.MapFileEndpoints();
+app.MapWorkspaceEndpoints();
 app.MapFallback("/api/{**rest}", () => Results.NotFound());
 if (serveSpa)
     app.MapFallbackToFile("index.html"); // client-side routes → React

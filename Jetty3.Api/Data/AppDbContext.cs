@@ -56,12 +56,30 @@ public class StoredFile
     public string UploadedBy { get; set; } = "";
 }
 
+/// <summary>A start-up workspace card on the home page (e.g. "Jetty 3 Start-Up", "Train 8 Start-Up").
+/// Jetty 3 itself is the existing shared document (AppState); rows here are the workspaces people add with "New workspace".
+/// Definition holds what the set-up wizard collected (phases, milestones, starting point) as JSON.</summary>
+public class Workspace
+{
+    public string Id { get; set; } = "w" + Guid.NewGuid().ToString("N")[..12];
+    public string Name { get; set; } = "";
+    public string Icon { get; set; } = "";
+    public int Color { get; set; }
+    public string Definition { get; set; } = "{}";
+    public string CreatedBy { get; set; } = "";       // e-mail, lower-case
+    public string CreatedByName { get; set; } = "";
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    public string UpdatedBy { get; set; } = "";
+}
+
 public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(options)
 {
     public DbSet<AppState> States => Set<AppState>();
     public DbSet<StateHistory> History => Set<StateHistory>();
     public DbSet<AppUser> Users => Set<AppUser>();
     public DbSet<StoredFile> Files => Set<StoredFile>();
+    public DbSet<Workspace> Workspaces => Set<Workspace>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -101,6 +119,19 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             e.Property(x => x.ContentType).HasMaxLength(200);
             e.Property(x => x.UploadedBy).HasMaxLength(256);
             e.Property(x => x.Data).HasColumnType("varbinary(max)");
+        });
+        b.Entity<Workspace>(e =>
+        {
+            e.ToTable("Workspaces");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).HasMaxLength(64);
+            e.Property(x => x.Name).HasMaxLength(200);
+            e.Property(x => x.Icon).HasMaxLength(32);
+            e.Property(x => x.Definition).HasColumnType("nvarchar(max)");
+            e.Property(x => x.CreatedBy).HasMaxLength(256);
+            e.Property(x => x.CreatedByName).HasMaxLength(256);
+            e.Property(x => x.UpdatedBy).HasMaxLength(256);
+            e.HasIndex(x => x.CreatedAt);
         });
     }
 }

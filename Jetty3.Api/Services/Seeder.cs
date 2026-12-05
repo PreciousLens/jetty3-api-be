@@ -8,6 +8,26 @@ namespace Jetty3.Api.Services;
 /// <summary>Creates the database tables (if allowed) and loads the starting data the first time the API runs.</summary>
 public static class Seeder
 {
+    /// <summary>Workspaces table (added Dec 2026). Safe to run repeatedly.</summary>
+    public const string WorkspacesSql = """
+        IF OBJECT_ID(N'dbo.Workspaces', N'U') IS NULL
+        BEGIN
+            CREATE TABLE dbo.Workspaces (
+                Id            NVARCHAR(64)  NOT NULL PRIMARY KEY,
+                Name          NVARCHAR(200) NOT NULL,
+                Icon          NVARCHAR(32)  NOT NULL,
+                Color         INT           NOT NULL,
+                Definition    NVARCHAR(MAX) NOT NULL,
+                CreatedBy     NVARCHAR(256) NOT NULL,
+                CreatedByName NVARCHAR(256) NOT NULL,
+                CreatedAt     DATETIME2     NOT NULL,
+                UpdatedAt     DATETIME2     NOT NULL,
+                UpdatedBy     NVARCHAR(256) NOT NULL
+            );
+            CREATE INDEX IX_Workspaces_CreatedAt ON dbo.Workspaces (CreatedAt);
+        END
+        """;
+
     public static async Task RunAsync(IServiceProvider services)
     {
         using var scope = services.CreateScope();
@@ -17,7 +37,11 @@ public static class Seeder
         var log = scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Seeder");
 
         if (cfg.GetValue("Database:AutoCreate", true))
+        {
             await db.Database.EnsureCreatedAsync();
+            // EnsureCreated only builds a brand-new database; tables added later are created here (same as schema.sql)
+            await db.Database.ExecuteSqlRawAsync(WorkspacesSql);
+        }
 
         if (await db.States.AnyAsync()) return;
 

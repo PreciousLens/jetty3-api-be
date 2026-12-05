@@ -36,4 +36,21 @@ CREATE TABLE dbo.StoredFiles (
     UploadedAt   DATETIME2      NOT NULL,
     UploadedBy   NVARCHAR(256)  NOT NULL
 );
--- The service account needs: SELECT, INSERT, UPDATE, DELETE on these four tables.
+-- Start-up workspaces on the home page (added Dec 2026; the API also creates it on start-up when Database:AutoCreate = true)
+IF OBJECT_ID(N'dbo.Workspaces', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Workspaces (
+        Id            NVARCHAR(64)  NOT NULL PRIMARY KEY,
+        Name          NVARCHAR(200) NOT NULL,
+        Icon          NVARCHAR(32)  NOT NULL,
+        Color         INT           NOT NULL,
+        Definition    NVARCHAR(MAX) NOT NULL,   -- JSON: phases, milestones, starting point
+        CreatedBy     NVARCHAR(256) NOT NULL,
+        CreatedByName NVARCHAR(256) NOT NULL,
+        CreatedAt     DATETIME2     NOT NULL,
+        UpdatedAt     DATETIME2     NOT NULL,
+        UpdatedBy     NVARCHAR(256) NOT NULL
+    );
+    CREATE INDEX IX_Workspaces_CreatedAt ON dbo.Workspaces (CreatedAt);
+END
+-- The service account needs: SELECT, INSERT, UPDATE, DELETE on these five tables.

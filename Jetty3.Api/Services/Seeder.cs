@@ -44,7 +44,7 @@ public static class Seeder
             await db.Database.ExecuteSqlRawAsync(RbacSetup.Sql);
         }
 
-        if (await db.States.AnyAsync()) { await RbacSetup.InitAsync(db, cfg, log); return; }
+        if (await db.States.AnyAsync()) { await RbacSetup.InitAsync(db, cfg, log); await RbacSetup.RemoveListedAsync(db, cfg, log); return; }
 
         var path = Path.Combine(env.ContentRootPath, "Data", "seed.json");
         var json = File.Exists(path) ? await File.ReadAllTextAsync(path) : "{\"meta\":{},\"people\":{},\"gates\":[]}";
@@ -70,5 +70,6 @@ public static class Seeder
         await db.SaveChangesAsync();
         log.LogInformation("Loaded starting data ({Bytes} bytes)", json.Length);
         await RbacSetup.InitAsync(db, cfg, log);
+        await RbacSetup.RemoveListedAsync(db, cfg, log);
     }
 }

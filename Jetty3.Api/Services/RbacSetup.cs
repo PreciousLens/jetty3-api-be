@@ -103,12 +103,34 @@ public static class RbacSetup
     /// <summary>First run of per-workspace access: carries today's access over so nobody gains or loses anything.
     /// Access:Admin becomes the administrator (or, if it isn't set, the Jetty 3 owner); Jetty 3 editors stay editors there; NLNG staff keep view access
     /// through the All Staff group; each workspace's creator becomes its Owner. Runs once (when no group exists yet).</summary>
+    /// <summary>Addresses in Access:RemoveUsers (comma-separated) are wrong or retired accounts: removed from the directory,
+    /// every workspace role and preferences on each start, and never made administrator. Safe to run repeatedly.</summary>
+    public static HashSet<string> Listed(IConfiguration cfg) =>
+        (cfg["Access:RemoveUsers"] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(x => x.ToLowerInvariant()).Where(x => x.Contains('@') && x != (cfg["Access:Admin"] ?? "").Trim().ToLowerInvariant()).ToHashSet();
+
+    public static async Task RemoveListedAsync(AppDbContext db, IConfiguration cfg, ILogger log)
+    {
+        var remove = Listed(cfg);
+        if (remove.Count == 0) return;
+        var users = await db.Users.Where(x => remove.Contains(x.Email)).ToListAsync();
+        var members = await db.Members.Where(x => remove.Contains(x.Email)).ToListAsync();
+        var prefs = await db.Prefs.Where(x => remove.Contains(x.Email)).ToListAsync();
+        if (users.Count + members.Count + prefs.Count == 0) return;
+        db.Users.RemoveRange(users); db.Members.RemoveRange(members); db.Prefs.RemoveRange(prefs);
+        foreach (var e in users.Select(x => x.Email).Union(members.Select(x => x.Email)).Distinct())
+            db.Audit.Add(new AuditEntry { Actor = "system", ActorName = "System", Action = "person.remove", Detail = $"Removed {e} (listed in Access:RemoveUsers)" });
+        await db.SaveChangesAsync();
+        log.LogWarning("Removed {N} listed account(s) from the directory", users.Count);
+    }
+
     public static async Task InitAsync(AppDbContext db, IConfiguration cfg, ILogger log)
     {
         if (await db.Groups.AnyAsync()) return;
         var now = DateTime.UtcNow;
         var admin = (cfg["Access:Admin"] ?? "").Trim().ToLowerInvariant();
-        var users = await db.Users.ToListAsync();
+        var remove = Listed(cfg);
+        var users = (await db.Users.ToListAsync()).Where(u => !remove.Contains(u.Email)).ToList();
         foreach (var u in users)
         {
             // Access:Admin names the one administrator; only when it isn't set does the old Jetty 3 owner become administrator.

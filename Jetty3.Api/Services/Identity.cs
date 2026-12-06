@@ -43,19 +43,41 @@ public class LocalTokenService(IConfiguration cfg)
         return k;
     }
 
-    public (string token, DateTime expiresAt) Issue(string email, string name, string type, TimeSpan life)
+    /// <summary>Audience of the short-lived ticket between a contractor's password and their two-step code.
+    /// The API only accepts tokens for <see cref="Audience"/>, so a ticket can't be used to call it.</summary>
+    public const string MfaAudience = "jetty3-mfa";
+
+    /// <param name="extra">optional claims from NLNG sign-in, e.g. department and ref_ind</param>
+    public (string token, DateTime expiresAt) Issue(string email, string name, string type, TimeSpan life, IDictionary<string, string>? extra = null)
+        => Write(email, name, type, life, Audience, extra);
+
+    public string IssueMfaTicket(string email) => Write(email, email, "mfa", TimeSpan.FromMinutes(5), MfaAudience, null).token;
+
+    /// <summary>The e-mail in a valid two-step ticket, or null.</summary>
+    public string? ReadMfaTicket(string ticket)
+    {
+        try
+        {
+            var p = Validation(); p.ValidAudience = MfaAudience;
+            var u = new JwtSecurityTokenHandler { MapInboundClaims = false }.ValidateToken(ticket, p, out _);
+            return u.FindFirstValue("amr_j3") == "mfa" ? u.FindFirstValue("email") : null;
+        }
+        catch { return null; }
+    }
+
+    private (string token, DateTime expiresAt) Write(string email, string name, string type, TimeSpan life, string audience, IDictionary<string, string>? extra)
     {
         var exp = DateTime.UtcNow.Add(life);
-        var jwt = new JwtSecurityToken(
-            issuer: Issuer, audience: Audience,
-            claims: new[]
-            {
-                new Claim(JwtRegisteredClaimNames.Sub, email),
-                new Claim("email", email),
-                new Claim("name", string.IsNullOrWhiteSpace(name) ? email : name),
-                new Claim("amr_j3", type),
-                new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
-            },
+        var claims = new List<Claim>
+        {
+            new(JwtRegisteredClaimNames.Sub, email),
+            new("email", email),
+            new("name", string.IsNullOrWhiteSpace(name) ? email : name),
+            new("amr_j3", type),
+            new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
+        };
+        foreach (var (k, v) in extra ?? new Dictionary<string, string>()) if (!string.IsNullOrWhiteSpace(v)) claims.Add(new Claim(k, v.Trim()));
+        var jwt = new JwtSecurityToken(issuer: Issuer, audience: audience, claims: claims,
             notBefore: DateTime.UtcNow, expires: exp,
             signingCredentials: new SigningCredentials(Key, SecurityAlgorithms.HmacSha256));
         return (new JwtSecurityTokenHandler().WriteToken(jwt), exp);
@@ -67,59 +89,4 @@ public class LocalTokenService(IConfiguration cfg)
         ValidateIssuer = true, ValidateAudience = true, ValidateIssuerSigningKey = true, ValidateLifetime = true,
         ClockSkew = TimeSpan.FromMinutes(2), NameClaimType = "name",
     };
-}
-
-/// <summary>Who may do what. Owner and editors are listed in AppUsers; any other signed-in NLNG user is a viewer.</summary>
-public class AccessService(AppDbContext db, IConfiguration cfg, ILogger<AccessService> log)
-{
-    private static readonly PasswordHasher<AppUser> Hasher = new();
-
-    public async Task<string> RoleOfAsync(ClaimsPrincipal user)
-    {
-        var email = user.Email();
-        if (email.Length == 0) return Roles.Viewer;
-        await EnsureOwnerAsync(user);
-        var u = await db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Email == email);
-        return u?.Role ?? Roles.Viewer;
-    }
-    public async Task<bool> CanEditAsync(ClaimsPrincipal user) => (await RoleOfAsync(user)) is Roles.Owner or Roles.Editor;
-    public async Task<bool> IsOwnerAsync(ClaimsPrincipal user) => (await RoleOfAsync(user)) == Roles.Owner;
-
-    /// <summary>First run: the owner comes from Access:InitialOwner. If that isn't configured, the first NLNG (single sign-on)
-    /// user to open the app becomes the owner — set Access:InitialOwner in production.</summary>
-    public async Task EnsureOwnerAsync(ClaimsPrincipal? user = null)
-    {
-        if (await db.Users.AnyAsync(x => x.Role == Roles.Owner)) return;
-        var initial = (cfg["Access:InitialOwner"] ?? "").Trim().ToLowerInvariant();
-        if (initial.Length == 0 && user != null && user.AuthType() != "local") initial = user.Email();
-        if (initial.Length == 0) return;
-        var existing = await db.Users.FirstOrDefaultAsync(x => x.Email == initial);
-        if (existing != null) existing.Role = Roles.Owner;
-        else db.Users.Add(new AppUser { Email = initial, Role = Roles.Owner, CreatedBy = "system" });
-        try { await db.SaveChangesAsync(); log.LogWarning("Owner set to {Owner}", initial); }
-        catch (DbUpdateException) { db.ChangeTracker.Clear(); } // another request created the owner at the same moment
-    }
-
-    public string HashPassword(AppUser u, string password) => Hasher.HashPassword(u, password);
-
-    /// <summary>Partner sign-in with lock-out after repeated failures.</summary>
-    public async Task<AppUser?> VerifyLocalAsync(string email, string password)
-    {
-        email = email.Trim().ToLowerInvariant();
-        var u = await db.Users.FirstOrDefaultAsync(x => x.Email == email && x.IsLocal);
-        if (u == null || u.PasswordHash == null) return null;
-        if (u.LockedUntil > DateTime.UtcNow) return null;
-        var ok = Hasher.VerifyHashedPassword(u, u.PasswordHash, password);
-        if (ok == PasswordVerificationResult.Failed)
-        {
-            u.FailedLogins++;
-            if (u.FailedLogins >= 5) { u.LockedUntil = DateTime.UtcNow.AddMinutes(15); u.FailedLogins = 0; }
-            await db.SaveChangesAsync();
-            return null;
-        }
-        if (ok == PasswordVerificationResult.SuccessRehashNeeded) u.PasswordHash = Hasher.HashPassword(u, password);
-        u.FailedLogins = 0; u.LockedUntil = null;
-        await db.SaveChangesAsync();
-        return u;
-    }
 }

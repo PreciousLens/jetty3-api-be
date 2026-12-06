@@ -69,6 +69,8 @@ auth.AddPolicyScheme("Smart", "Entra ID or local token", o =>
 });
 builder.Services.AddAuthorization();
 builder.Services.AddScoped<AccessService>();
+// encrypts contractors' two-step secrets; on App Service the key ring is kept in the site's storage (shared by all instances)
+builder.Services.AddDataProtection().SetApplicationName("Jetty3.Api");
 
 // ---------- hardening ----------
 builder.Services.AddRateLimiter(o =>
@@ -112,11 +114,21 @@ app.Use(async (ctx, next) =>
 {
     var h = ctx.Response.Headers;
     h["X-Content-Type-Options"] = "nosniff";
-    h["X-Frame-Options"] = "DENY";
     h["Referrer-Policy"] = "strict-origin-when-cross-origin";
-    h["Content-Security-Policy"] = cfg["Security:ContentSecurityPolicy"] ??
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; " +
-        "connect-src 'self' https://login.microsoftonline.com; frame-src https://login.microsoftonline.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+    // Settings (settings.html) is a self-contained page the app shows in a frame on the same site, so it may be framed by
+    // this site only and runs its own inline script. Everything else keeps the strict policy.
+    if (ctx.Request.Path.Equals("/settings.html", StringComparison.OrdinalIgnoreCase))
+    {
+        h["X-Frame-Options"] = "SAMEORIGIN";
+        h["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'";
+    }
+    else
+    {
+        h["X-Frame-Options"] = "DENY";
+        h["Content-Security-Policy"] = cfg["Security:ContentSecurityPolicy"] ??
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; " +
+            "connect-src 'self' https://login.microsoftonline.com; frame-src 'self' https://login.microsoftonline.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+    }
     await next();
 });
 app.UseCors("dev");
@@ -140,6 +152,7 @@ app.MapStateEndpoints();
 app.MapUserEndpoints();
 app.MapFileEndpoints();
 app.MapWorkspaceEndpoints();
+app.MapAccessEndpoints();
 app.MapFallback("/api/{**rest}", () => Results.NotFound());
 if (serveSpa)
     app.MapFallbackToFile("index.html"); // client-side routes → React

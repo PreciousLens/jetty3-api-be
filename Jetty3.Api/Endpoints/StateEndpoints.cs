@@ -15,8 +15,9 @@ public static class StateEndpoints
     {
         var g = app.MapGroup("/api/state").RequireAuthorization();
 
-        g.MapGet("", async (AppDbContext db, HttpContext http) =>
+        g.MapGet("", async (AppDbContext db, AccessService access, HttpContext http) =>
         {
+            if (!await access.CanReadAsync(http.User, Ws.Jetty3)) return Results.Json(new { message = "You don't have access to Jetty 3" }, statusCode: 403);
             var s = await db.States.AsNoTracking().FirstOrDefaultAsync(x => x.Id == 1);
             if (s == null) return Results.NotFound();
             http.Response.Headers["ETag"] = $"\"{s.Version}\"";
@@ -60,13 +61,13 @@ public static class StateEndpoints
             return Results.Ok(new { version = s.Version, updatedAt = s.UpdatedAt });
         });
 
-        g.MapGet("/history", async (int? take, AppDbContext db) =>
-            Results.Ok(await db.History.AsNoTracking().OrderByDescending(x => x.Id).Take(Math.Clamp(take ?? 30, 1, 200))
+        g.MapGet("/history", async (int? take, AppDbContext db, AccessService access, HttpContext http) =>
+            !await access.AllowedAsync(http.User, Ws.Jetty3, "data.2") ? Results.Json(new { message = "Not allowed" }, statusCode: 403) : Results.Ok(await db.History.AsNoTracking().OrderByDescending(x => x.Id).Take(Math.Clamp(take ?? 30, 1, 200))
                 .Select(x => new { id = x.Id, version = x.Version, updatedAt = x.UpdatedAt, updatedBy = x.UpdatedBy, size = x.Json.Length }).ToListAsync()));
 
         g.MapPost("/history/{id:long}/restore", async (long id, AppDbContext db, AccessService access, HttpContext http) =>
         {
-            if (!await access.IsOwnerAsync(http.User)) return Results.Json(new { message = "Owner only" }, statusCode: 403);
+            if (!await access.AllowedAsync(http.User, Ws.Jetty3, "ws.2")) return Results.Json(new { message = "Owner only" }, statusCode: 403);
             var h = await db.History.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id);
             var s = await db.States.FirstOrDefaultAsync(x => x.Id == 1);
             if (h == null || s == null) return Results.NotFound();

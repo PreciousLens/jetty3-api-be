@@ -53,4 +53,99 @@ BEGIN
     );
     CREATE INDEX IX_Workspaces_CreatedAt ON dbo.Workspaces (CreatedAt);
 END
--- The service account needs: SELECT, INSERT, UPDATE, DELETE on these five tables.
+
+-- ===== Per-workspace access and per-workspace data (Dec 2026). Safe to run more than once; the API runs the same
+-- statements on start-up when Database:AutoCreate = true. On first start the API carries today's access over
+-- (Jetty 3 owner -> administrator, editors -> Jetty 3 Editors, NLNG sign-ins -> Jetty 3 Viewers through "All Staff").
+IF COL_LENGTH('dbo.AppUsers', 'IsAdmin') IS NULL ALTER TABLE dbo.AppUsers ADD IsAdmin BIT NOT NULL CONSTRAINT DF_AppUsers_IsAdmin DEFAULT 0;
+IF COL_LENGTH('dbo.AppUsers', 'Department') IS NULL ALTER TABLE dbo.AppUsers ADD Department NVARCHAR(200) NOT NULL CONSTRAINT DF_AppUsers_Department DEFAULT '';
+IF COL_LENGTH('dbo.AppUsers', 'JobTitle') IS NULL ALTER TABLE dbo.AppUsers ADD JobTitle NVARCHAR(200) NOT NULL CONSTRAINT DF_AppUsers_JobTitle DEFAULT '';
+IF COL_LENGTH('dbo.AppUsers', 'RefInd') IS NULL ALTER TABLE dbo.AppUsers ADD RefInd NVARCHAR(64) NOT NULL CONSTRAINT DF_AppUsers_RefInd DEFAULT '';
+IF COL_LENGTH('dbo.AppUsers', 'Status') IS NULL ALTER TABLE dbo.AppUsers ADD Status NVARCHAR(16) NOT NULL CONSTRAINT DF_AppUsers_Status DEFAULT 'active';
+IF COL_LENGTH('dbo.AppUsers', 'LastSeenAt') IS NULL ALTER TABLE dbo.AppUsers ADD LastSeenAt DATETIME2 NULL;
+IF COL_LENGTH('dbo.AppUsers', 'Phone') IS NULL ALTER TABLE dbo.AppUsers ADD Phone NVARCHAR(64) NOT NULL CONSTRAINT DF_AppUsers_Phone DEFAULT '';
+IF COL_LENGTH('dbo.AppUsers', 'AccessEnds') IS NULL ALTER TABLE dbo.AppUsers ADD AccessEnds DATETIME2 NULL;
+IF OBJECT_ID(N'dbo.WorkspaceMembers', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.WorkspaceMembers (
+        WorkspaceId NVARCHAR(64)  NOT NULL,
+        Email       NVARCHAR(256) NOT NULL,
+        Role        NVARCHAR(16)  NOT NULL,   -- Owner | Editor | Contributor | Viewer | Signatory
+        UpdatedAt   DATETIME2     NOT NULL,
+        UpdatedBy   NVARCHAR(256) NOT NULL,
+        CONSTRAINT PK_WorkspaceMembers PRIMARY KEY (WorkspaceId, Email)
+    );
+    CREATE INDEX IX_WorkspaceMembers_Email ON dbo.WorkspaceMembers (Email);
+END
+IF OBJECT_ID(N'dbo.AccessGroups', N'U') IS NULL
+    CREATE TABLE dbo.AccessGroups (
+        Id        NVARCHAR(64)   NOT NULL PRIMARY KEY,
+        Name      NVARCHAR(200)  NOT NULL,
+        Domains   NVARCHAR(1000) NOT NULL,   -- comma-separated e-mail domains
+        SortOrder INT            NOT NULL
+    );
+IF OBJECT_ID(N'dbo.GroupRoles', N'U') IS NULL
+    CREATE TABLE dbo.GroupRoles (
+        GroupId     NVARCHAR(64) NOT NULL,
+        WorkspaceId NVARCHAR(64) NOT NULL,
+        Role        NVARCHAR(16) NOT NULL,   -- Contributor | Viewer
+        CONSTRAINT PK_GroupRoles PRIMARY KEY (GroupId, WorkspaceId)
+    );
+IF OBJECT_ID(N'dbo.WorkspaceModules', N'U') IS NULL
+    CREATE TABLE dbo.WorkspaceModules (
+        WorkspaceId NVARCHAR(64) NOT NULL,
+        Module      NVARCHAR(32) NOT NULL,
+        CONSTRAINT PK_WorkspaceModules PRIMARY KEY (WorkspaceId, Module)
+    );
+IF OBJECT_ID(N'dbo.RolePermissions', N'U') IS NULL
+    CREATE TABLE dbo.RolePermissions (
+        Scope      NVARCHAR(64) NOT NULL,    -- '*' = all workspaces, else a workspace id
+        Role       NVARCHAR(16) NOT NULL,
+        Permission NVARCHAR(64) NOT NULL,
+        Allowed    BIT          NOT NULL,
+        CONSTRAINT PK_RolePermissions PRIMARY KEY (Scope, Role, Permission)
+    );
+IF OBJECT_ID(N'dbo.AuditLog', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.AuditLog (
+        Id          BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        At          DATETIME2      NOT NULL,
+        Actor       NVARCHAR(256)  NOT NULL,
+        ActorName   NVARCHAR(256)  NOT NULL,
+        WorkspaceId NVARCHAR(64)   NULL,
+        Action      NVARCHAR(64)   NOT NULL,
+        Detail      NVARCHAR(2000) NOT NULL
+    );
+    CREATE INDEX IX_AuditLog_At ON dbo.AuditLog (At);
+END
+IF OBJECT_ID(N'dbo.UserPrefs', N'U') IS NULL
+    CREATE TABLE dbo.UserPrefs (
+        Email     NVARCHAR(256) NOT NULL PRIMARY KEY,
+        Json      NVARCHAR(MAX) NOT NULL,
+        UpdatedAt DATETIME2     NOT NULL
+    );
+IF OBJECT_ID(N'dbo.WorkspaceStates', N'U') IS NULL
+    CREATE TABLE dbo.WorkspaceStates (
+        WorkspaceId NVARCHAR(64)  NOT NULL PRIMARY KEY,
+        Json        NVARCHAR(MAX) NOT NULL,
+        Version     INT           NOT NULL,
+        UpdatedAt   DATETIME2     NOT NULL,
+        UpdatedBy   NVARCHAR(256) NOT NULL,
+        RowVersion  ROWVERSION    NOT NULL
+    );
+IF OBJECT_ID(N'dbo.WorkspaceStateHistory', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.WorkspaceStateHistory (
+        Id          BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        WorkspaceId NVARCHAR(64)  NOT NULL,
+        Version     INT           NOT NULL,
+        Json        NVARCHAR(MAX) NOT NULL,
+        UpdatedAt   DATETIME2     NOT NULL,
+        UpdatedBy   NVARCHAR(256) NOT NULL
+    );
+    CREATE INDEX IX_WorkspaceStateHistory_Ws ON dbo.WorkspaceStateHistory (WorkspaceId, Id);
+END
+
+
+-- The service account needs SELECT, INSERT, UPDATE, DELETE on every table above (14 tables), and ALTER on dbo.AppUsers
+-- the first time if the API applies the column changes itself.

@@ -41,9 +41,10 @@ public static class Seeder
             await db.Database.EnsureCreatedAsync();
             // EnsureCreated only builds a brand-new database; tables added later are created here (same as schema.sql)
             await db.Database.ExecuteSqlRawAsync(WorkspacesSql);
+            await db.Database.ExecuteSqlRawAsync(RbacSetup.Sql);
         }
 
-        if (await db.States.AnyAsync()) return;
+        if (await db.States.AnyAsync()) { await RbacSetup.InitAsync(db, cfg, log); return; }
 
         var path = Path.Combine(env.ContentRootPath, "Data", "seed.json");
         var json = File.Exists(path) ? await File.ReadAllTextAsync(path) : "{\"meta\":{},\"people\":{},\"gates\":[]}";
@@ -68,5 +69,6 @@ public static class Seeder
         db.States.Add(new AppState { Id = 1, Json = node.ToJsonString(), Version = 1, UpdatedAt = DateTime.UtcNow, UpdatedBy = "seed" });
         await db.SaveChangesAsync();
         log.LogInformation("Loaded starting data ({Bytes} bytes)", json.Length);
+        await RbacSetup.InitAsync(db, cfg, log);
     }
 }

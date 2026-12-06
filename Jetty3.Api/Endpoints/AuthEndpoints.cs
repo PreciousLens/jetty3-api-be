@@ -1,12 +1,16 @@
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
+using Jetty3.Api.Data;
 using Jetty3.Api.Services;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.EntityFrameworkCore;
 
 namespace Jetty3.Api.Endpoints;
 
 public record LocalLoginRequest(string Username, string Password);
 public record DevLoginRequest(string Email);
 public record CasLoginRequest(string Ticket, string Service, string? State);
+public record TwoFactorRequest(string Ticket, string Code);
 
 public static class AuthEndpoints
 {
@@ -38,16 +42,55 @@ public static class AuthEndpoints
                 appName = cfg["App:Name"] ?? "T7 Commissioning & Start-Up",
                 // Dev-only escape hatch when CAS is also configured (hold Shift+click or ?dev=1).
                 allowDevLogin = devLoginEnabled,
+                partnerTwoFactor = cfg.GetValue("Auth:PartnerTwoFactor", true),
             });
         }).AllowAnonymous();
 
-        // Partner / contractor accounts (username = email, password set by the owner in Editors & access).
-        app.MapPost("/api/auth/local", async (LocalLoginRequest req, AccessService access, LocalTokenService tokens, IConfiguration cfg) =>
+        // Partner / contractor accounts: username = e-mail, password set by the administrator in Settings › People.
+        // With Auth:PartnerTwoFactor (on by default) the password alone gives a 5-minute ticket; the code from an
+        // authenticator app then gives the real token. First sign-in: the app shows a QR code to set the authenticator up.
+        app.MapPost("/api/auth/local", async (LocalLoginRequest req, AccessService access, LocalTokenService tokens, IConfiguration cfg, AppDbContext db, IDataProtectionProvider dp) =>
         {
             if (!cfg.GetValue("Auth:EnablePartnerLogin", true)) return Results.NotFound();
             if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrEmpty(req.Password)) return Results.Unauthorized();
             var u = await access.VerifyLocalAsync(req.Username, req.Password);
             if (u == null) return Results.Unauthorized();
+            if (!cfg.GetValue("Auth:PartnerTwoFactor", true))
+            {
+                var (token, exp) = tokens.Issue(u.Email, u.DisplayName, "local", TimeSpan.FromHours(cfg.GetValue("Auth:LocalTokenHours", 12)));
+                return Results.Ok(new { token, expiresAt = exp });
+            }
+            var ticket = tokens.IssueMfaTicket(u.Email);
+            if (u.TotpEnabled && u.TotpSecret != null) return Results.Ok(new { mfa = "code", ticket });
+            // not set up yet (or reset by the administrator): a new secret, kept encrypted until the first code proves it
+            var secret = Totp.NewSecret();
+            var tracked = await db.Users.FirstAsync(x => x.Email == u.Email);
+            tracked.TotpSecret = dp.CreateProtector("Jetty3.Totp").Protect(secret); tracked.TotpEnabled = false; tracked.TotpLastStep = 0;
+            await db.SaveChangesAsync();
+            var issuer = cfg["App:Name"] ?? "T7 Commissioning & Start-Up";
+            return Results.Ok(new { mfa = "setup", ticket, secret, uri = Totp.Uri(issuer, u.Email, secret) });
+        }).AllowAnonymous().RequireRateLimiting("login");
+
+        app.MapPost("/api/auth/local/2fa", async (TwoFactorRequest req, LocalTokenService tokens, IConfiguration cfg, AppDbContext db, IDataProtectionProvider dp) =>
+        {
+            var email = tokens.ReadMfaTicket(req.Ticket ?? "");
+            if (email == null) return Results.Json(new { message = "That took too long. Sign in again." }, statusCode: 401);
+            var u = await db.Users.FirstOrDefaultAsync(x => x.Email == email && x.IsLocal);
+            if (u?.TotpSecret == null || u.Status == "suspended" || u.LockedUntil > DateTime.UtcNow) return Results.Unauthorized();
+            string secret;
+            try { secret = dp.CreateProtector("Jetty3.Totp").Unprotect(u.TotpSecret); } catch { return Results.Unauthorized(); }
+            var step = Totp.Verify(secret, req.Code ?? "", u.TotpLastStep);
+            if (step == null)
+            {
+                u.FailedLogins++;
+                if (u.FailedLogins >= 5) { u.LockedUntil = DateTime.UtcNow.AddMinutes(15); u.FailedLogins = 0; }
+                await db.SaveChangesAsync();
+                return Results.Json(new { message = "That code isn't right. Check the time on your phone and try the next code." }, statusCode: 401);
+            }
+            var firstTime = !u.TotpEnabled;
+            u.TotpEnabled = true; u.TotpLastStep = step.Value; u.FailedLogins = 0;
+            if (firstTime) db.Audit.Add(new AuditEntry { Actor = u.Email, ActorName = u.DisplayName, Action = "2fa.setup", Detail = $"{(string.IsNullOrEmpty(u.DisplayName) ? u.Email : u.DisplayName)} set up two-step sign-in" });
+            await db.SaveChangesAsync();
             var (token, exp) = tokens.Issue(u.Email, u.DisplayName, "local", TimeSpan.FromHours(cfg.GetValue("Auth:LocalTokenHours", 12)));
             return Results.Ok(new { token, expiresAt = exp });
         }).AllowAnonymous().RequireRateLimiting("login");
@@ -80,7 +123,9 @@ public static class AuthEndpoints
             var email = (body.User.Email ?? "").Trim().ToLowerInvariant();
             if (email.Length == 0) return Results.Unauthorized();
             var name = string.IsNullOrWhiteSpace(body.User.DisplayName) ? email : body.User.DisplayName!.Trim();
-            var (token, exp) = tokens.Issue(email, name, "cas", TimeSpan.FromHours(cfg.GetValue("Auth:LocalTokenHours", 12)));
+            // department and ref indicator come from NLNG sign-in when CAS sends them (they keep the directory up to date)
+            var extra = new Dictionary<string, string> { ["department"] = body.User.Department ?? "", ["ref_ind"] = body.User.RefInd ?? "" };
+            var (token, exp) = tokens.Issue(email, name, "cas", TimeSpan.FromHours(cfg.GetValue("Auth:LocalTokenHours", 12)), extra);
             return Results.Ok(new { token, expiresAt = exp, email, name });
         }).AllowAnonymous().RequireRateLimiting("login");
 
@@ -94,13 +139,24 @@ public static class AuthEndpoints
                 return Results.Ok(new { token, expiresAt = exp });
             }).AllowAnonymous();
 
-        app.MapGet("/api/me", async (HttpContext http, AccessService access) =>
+        // Who am I: role in every workspace I can see (roles), whether I'm the administrator, and my own preferences.
+        // role / canEdit / isOwner describe Jetty 3, as before. Every call also refreshes the directory from the sign-in.
+        app.MapGet("/api/me", async (HttpContext http, AccessService access, AppDbContext db) =>
         {
-            var role = await access.RoleOfAsync(http.User);
+            await access.TouchAsync(http.User);
+            var roles = await access.RolesAsync(http.User);
+            var isAdmin = await access.IsAdminAsync(http.User);
+            var j3 = roles.GetValueOrDefault(Ws.Jetty3);
+            var prefs = await db.Prefs.AsNoTracking().FirstOrDefaultAsync(x => x.Email == http.User.Email());
+            var self = await db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Email == http.User.Email());
+            var admin = await db.Users.AsNoTracking().Where(x => x.IsAdmin).Select(x => new { x.Email, x.DisplayName }).FirstOrDefaultAsync();
             return Results.Ok(new
             {
-                email = http.User.Email(), name = http.User.DisplayName(), role,
-                canEdit = role is "owner" or "editor", isOwner = role == "owner", authType = http.User.AuthType(),
+                email = http.User.Email(), name = http.User.DisplayName(), role = await access.RoleOfAsync(http.User),
+                canEdit = WsRoles.CanWrite(j3), isOwner = WsRoles.CanManage(j3), authType = http.User.AuthType(),
+                isAdmin, roles, prefs = AccessEndpoints.Raw(prefs?.Json ?? "{}"),
+                suspended = self?.Status == "suspended" || (self?.AccessEnds is { } end && end.Date < DateTime.UtcNow.Date),
+                adminName = admin == null ? "" : string.IsNullOrWhiteSpace(admin.DisplayName) ? AccessEndpoints.NameFromEmail(admin.Email) : admin.DisplayName,
             });
         }).RequireAuthorization();
     }
@@ -116,5 +172,8 @@ public static class AuthEndpoints
         [JsonPropertyName("userId")] public string? UserId { get; set; }
         [JsonPropertyName("email")] public string? Email { get; set; }
         [JsonPropertyName("displayName")] public string? DisplayName { get; set; }
+        /// <summary>Optional: only used if NLNG CAS returns them (IT to confirm the field names).</summary>
+        [JsonPropertyName("department")] public string? Department { get; set; }
+        [JsonPropertyName("refIndicator")] public string? RefInd { get; set; }
     }
 }

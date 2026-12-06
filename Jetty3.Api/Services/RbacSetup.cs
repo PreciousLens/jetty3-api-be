@@ -101,7 +101,7 @@ public static class RbacSetup
         """;
 
     /// <summary>First run of per-workspace access: carries today's access over so nobody gains or loses anything.
-    /// The Jetty 3 owner becomes the administrator; Jetty 3 editors stay editors there; NLNG staff keep view access
+    /// Access:Admin becomes the administrator (or, if it isn't set, the Jetty 3 owner); Jetty 3 editors stay editors there; NLNG staff keep view access
     /// through the All Staff group; each workspace's creator becomes its Owner. Runs once (when no group exists yet).</summary>
     public static async Task InitAsync(AppDbContext db, IConfiguration cfg, ILogger log)
     {
@@ -111,8 +111,11 @@ public static class RbacSetup
         var users = await db.Users.ToListAsync();
         foreach (var u in users)
         {
-            if (u.Role == Roles.Owner || u.Email == admin) u.IsAdmin = true;
-            else db.Members.Add(new WorkspaceMember { WorkspaceId = Ws.Jetty3, Email = u.Email, Role = u.Role == Roles.Editor ? WsRoles.Editor : WsRoles.Viewer, UpdatedAt = now, UpdatedBy = "migration" });
+            // Access:Admin names the one administrator; only when it isn't set does the old Jetty 3 owner become administrator.
+            // (The old owner, e.g. a wrong address, otherwise stays on as a Jetty 3 Editor.)
+            var makeAdmin = admin.Length > 0 ? u.Email == admin : u.Role == Roles.Owner;
+            if (makeAdmin) u.IsAdmin = true;
+            else db.Members.Add(new WorkspaceMember { WorkspaceId = Ws.Jetty3, Email = u.Email, Role = u.Role is Roles.Owner or Roles.Editor ? WsRoles.Editor : WsRoles.Viewer, UpdatedAt = now, UpdatedBy = "migration" });
         }
         if (admin.Length > 0 && users.All(x => x.Email != admin)) db.Users.Add(new AppUser { Email = admin, IsAdmin = true, Role = Roles.Owner, CreatedBy = "migration" });
 

@@ -62,7 +62,20 @@ auth.AddPolicyScheme("Smart", "Entra ID or local token", o =>
         {
             var t = h["Bearer ".Length..].Trim();
             var handler = new JwtSecurityTokenHandler();
-            if (handler.CanReadToken(t) && handler.ReadJwtToken(t).Issuer == LocalTokenService.Issuer) return "Local";
+            try
+            {
+                // If the bearer value isn't a valid JWT, JwtSecurityTokenHandler.ReadJwtToken throws.
+                // We must not let that surface as HTTP 500; treat it as an auth failure instead.
+                if (handler.CanReadToken(t))
+                {
+                    var jwt = handler.ReadJwtToken(t);
+                    if (jwt.Issuer == LocalTokenService.Issuer) return "Local";
+                }
+            }
+            catch
+            {
+                // Ignore malformed token; let the underlying auth handler decide the final 401/403.
+            }
         }
         return entraEnabled ? "Entra" : "Local";
     };

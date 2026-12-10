@@ -4,6 +4,7 @@ using Jetty3.Api.Data;
 using Jetty3.Api.Endpoints;
 using Jetty3.Api.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Identity.Web;

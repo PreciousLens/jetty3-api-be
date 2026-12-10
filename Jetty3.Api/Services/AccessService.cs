@@ -142,16 +142,22 @@ public class AccessService(AppDbContext db, IConfiguration cfg, ILogger<AccessSe
     public Task<bool> IsOwnerAsync(ClaimsPrincipal user) => CanManageAsync(user, Ws.Jetty3);
     public Task EnsureOwnerAsync(ClaimsPrincipal? user = null) => EnsureAdminAsync(user);
 
-    /// <summary>There is always an administrator. First run: Access:Admin (or the older Access:InitialOwner);
-    /// if neither is set, the first NLNG single sign-on user becomes the administrator — set Access:Admin in production.</summary>
+    /// <summary>There is always an administrator. Access:Admin (or Access:InitialOwner) is promoted on every check
+    /// so a configured admin is not stuck as Viewer if RBAC already initialised with someone else.
+    /// If neither is set, the first NLNG single sign-on user becomes the administrator.</summary>
     public async Task EnsureAdminAsync(ClaimsPrincipal? user = null)
     {
-        if (await db.Users.AnyAsync(x => x.IsAdmin)) return;
         var initial = (cfg["Access:Admin"] ?? "").Trim().ToLowerInvariant();
         if (initial.Length == 0) initial = (cfg["Access:InitialOwner"] ?? "").Trim().ToLowerInvariant();
         if (initial.Length == 0 && user != null && user.AuthType() != "local") initial = user.Email();
-        if (initial.Length == 0) return;
+        if (initial.Length == 0)
+        {
+            if (await db.Users.AnyAsync(x => x.IsAdmin)) return;
+            return;
+        }
+
         var existing = await db.Users.FirstOrDefaultAsync(x => x.Email == initial);
+        if (existing is { IsAdmin: true }) return;
         if (existing != null) existing.IsAdmin = true;
         else db.Users.Add(new AppUser { Email = initial, IsAdmin = true, Role = Roles.Owner, CreatedBy = "system" });
         try { await db.SaveChangesAsync(); _users.Remove(initial); log.LogWarning("Administrator set to {Admin}", initial); }

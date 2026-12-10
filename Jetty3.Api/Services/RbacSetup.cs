@@ -124,6 +124,20 @@ public static class RbacSetup
         log.LogWarning("Removed {N} listed account(s) from the directory", users.Count);
     }
 
+    /// <summary>Keeps Access:Admin as IsAdmin even after RBAC was already initialised (safe to run every start).</summary>
+    public static async Task SyncConfiguredAdminAsync(AppDbContext db, IConfiguration cfg, ILogger log)
+    {
+        var admin = (cfg["Access:Admin"] ?? "").Trim().ToLowerInvariant();
+        if (admin.Length == 0) admin = (cfg["Access:InitialOwner"] ?? "").Trim().ToLowerInvariant();
+        if (admin.Length == 0 || Listed(cfg).Contains(admin)) return;
+        var u = await db.Users.FirstOrDefaultAsync(x => x.Email == admin);
+        if (u is { IsAdmin: true }) return;
+        if (u != null) u.IsAdmin = true;
+        else db.Users.Add(new AppUser { Email = admin, IsAdmin = true, Role = Roles.Owner, CreatedBy = "system" });
+        await db.SaveChangesAsync();
+        log.LogWarning("Synced Access:Admin → IsAdmin for {Admin}", admin);
+    }
+
     public static async Task InitAsync(AppDbContext db, IConfiguration cfg, ILogger log)
     {
         if (await db.Groups.AnyAsync()) return;

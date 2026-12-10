@@ -32,7 +32,7 @@ public static class StateEndpoints
             return s == null ? Results.NotFound() : Results.Ok(s);
         });
 
-        g.MapPut("", async (SaveRequest req, bool? force, AppDbContext db, AccessService access, HttpContext http, IConfiguration cfg) =>
+        g.MapPut("", async (SaveRequest req, bool? force, AppDbContext db, AccessService access, HttpContext http, IConfiguration cfg, NotifyQueue notify) =>
         {
             if (!await access.CanEditAsync(http.User)) return Results.Json(new { message = "View only" }, statusCode: 403);
             if (force == true && !await access.IsOwnerAsync(http.User)) return Results.Json(new { message = "Owner only" }, statusCode: 403);
@@ -50,6 +50,7 @@ public static class StateEndpoints
             if (force != true && req.BaseVersion != s.Version) return Results.Json(EnvelopeObj(s), statusCode: 409);
 
             db.History.Add(new StateHistory { Version = s.Version, Json = s.Json, UpdatedAt = s.UpdatedAt, UpdatedBy = s.UpdatedBy });
+            var before = s.Json;
             s.Json = json; s.Version++; s.UpdatedAt = DateTime.UtcNow; s.UpdatedBy = http.User.Email();
             try { await db.SaveChangesAsync(); }
             catch (DbUpdateConcurrencyException)
@@ -58,6 +59,7 @@ public static class StateEndpoints
                 return Results.Json(EnvelopeObj(latest), statusCode: 409);
             }
             await PruneAsync(db, cfg.GetValue("State:KeepVersions", 500));
+            notify.Enqueue(Ws.Jetty3, before, json, http.User.Email()); // "assigned to me" / "marked done" emails
             return Results.Ok(new { version = s.Version, updatedAt = s.UpdatedAt });
         });
 

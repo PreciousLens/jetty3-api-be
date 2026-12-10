@@ -138,7 +138,7 @@ public static class WorkspaceEndpoints
             return Results.Ok(s ?? new { version = 0, updatedAt = DateTime.MinValue, updatedBy = "" });
         });
 
-        g.MapPut("/{id}/state", async (string id, SaveRequest req, bool? force, AppDbContext db, AccessService access, HttpContext http, IConfiguration cfg) =>
+        g.MapPut("/{id}/state", async (string id, SaveRequest req, bool? force, AppDbContext db, AccessService access, HttpContext http, IConfiguration cfg, NotifyQueue notify) =>
         {
             if (!await db.Workspaces.AnyAsync(x => x.Id == id)) return Results.NotFound();
             if (!await access.CanEditAsync(http.User, id)) return Results.Json(new { message = "View only" }, statusCode: 403);
@@ -151,6 +151,7 @@ public static class WorkspaceEndpoints
             if (json.Length > maxMb * 1024L * 1024L) return Results.BadRequest(new { message = $"Document larger than {maxMb} MB" });
             var me = http.User.Email();
             var s = await db.WsStates.FirstOrDefaultAsync(x => x.WorkspaceId == id);
+            var before = s?.Json ?? "{}";
             if (s == null)
             {
                 if (req.BaseVersion != 0 && force != true) return Results.Json(new { version = 0, data = (object?)null }, statusCode: 409);
@@ -178,6 +179,7 @@ public static class WorkspaceEndpoints
                 var cutoff = await db.WsHistory.Where(x => x.WorkspaceId == id).OrderByDescending(x => x.Id).Skip(keep).Select(x => x.Id).FirstOrDefaultAsync();
                 if (cutoff > 0) await db.WsHistory.Where(x => x.WorkspaceId == id && x.Id <= cutoff).ExecuteDeleteAsync();
             }
+            notify.Enqueue(id, before, json, me); // "assigned to me" / "marked done" emails
             return Results.Ok(new { version = s.Version, updatedAt = s.UpdatedAt });
         });
 

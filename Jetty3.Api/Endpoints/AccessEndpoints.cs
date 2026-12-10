@@ -17,6 +17,7 @@ public static partial class AccessEndpoints
 {
     private sealed class Forbidden(string message) : Exception(message);
     public record PasswordRequest(string? Password);
+    public record DecideRequest(string? Status);
 
     /// <summary>Staff sign in with single sign-on: their domain is in the All Staff group (nlng.com, nsml.com).</summary>
     private static async Task<bool> IsStaffAsync(AppDbContext db, string email)
@@ -42,21 +43,21 @@ public static partial class AccessEndpoints
     {
         var g = app.MapGroup("/api/access").RequireAuthorization();
 
-        g.MapGet("", async (AppDbContext db, AccessService access, HttpContext http) =>
+        g.MapGet("", async (AppDbContext db, AccessService access, IConfiguration cfg, HttpContext http) =>
         {
             var c = await CallerAsync(db, access, http.User);
             if (!c.IsAdmin && c.Managed.Count == 0) return Results.Json(new { message = "Only the administrator and workspace owners manage access" }, statusCode: 403);
-            return Results.Ok(await SnapshotAsync(db, c));
+            return Results.Ok(await SnapshotAsync(db, c, cfg));
         });
 
-        g.MapPut("", async (JsonObject body, AppDbContext db, AccessService access, HttpContext http) =>
+        g.MapPut("", async (JsonObject body, AppDbContext db, AccessService access, IConfiguration cfg, HttpContext http) =>
         {
             var c = await CallerAsync(db, access, http.User);
             if (!c.IsAdmin && c.Managed.Count == 0) return Results.Json(new { message = "Only the administrator and workspace owners manage access" }, statusCode: 403);
             try { await ApplyAsync(db, c, body); }
             catch (Forbidden f) { db.ChangeTracker.Clear(); return Results.Json(new { message = f.Message }, statusCode: 403); }
             catch (ArgumentException a) { db.ChangeTracker.Clear(); return Results.BadRequest(new { message = a.Message }); }
-            return Results.Ok(await SnapshotAsync(db, c));
+            return Results.Ok(await SnapshotAsync(db, c, cfg));
         });
 
         g.MapGet("/audit", async (int? take, string? ws, AppDbContext db, AccessService access, HttpContext http) =>
@@ -95,6 +96,58 @@ public static partial class AccessEndpoints
             return Results.NoContent();
         });
 
+        // ---- access requests: someone without access asks from the home page; the administrator approves or declines in Settings ----
+        g.MapGet("/request", async (AppDbContext db, IConfiguration cfg, HttpContext http) =>
+        {
+            var e = http.User.Email();
+            var r = await db.AccessRequests.AsNoTracking().Where(x => x.Email == e).OrderByDescending(x => x.Id).FirstOrDefaultAsync();
+            return r == null ? Results.Ok((object?)null) : Results.Ok(ReqDto(r, cfg));
+        });
+        g.MapPost("/request", async (AppDbContext db, IConfiguration cfg, IMailer mail, ILoggerFactory lf, HttpContext http) =>
+        {
+            var e = http.User.Email(); if (e.Length == 0) return Results.BadRequest(new { message = "Sign in first" });
+            var name = http.User.DisplayName(); if (string.IsNullOrWhiteSpace(name) || name == e) name = NameFromEmail(e);
+            var open = await db.AccessRequests.Where(x => x.Email == e && x.Status == "pending").ToListAsync();
+            if (open.Count > 0) return Results.Ok(ReqDto(open[^1], cfg)); // already waiting: don't email the administrator again
+            var r = new AccessRequest { Email = e, Name = name, At = DateTime.UtcNow, Status = "pending" };
+            db.AccessRequests.Add(r);
+            db.Audit.Add(new AuditEntry { Actor = e, ActorName = name, Action = "access.request", Detail = $"{name} ({e}) asked for access" });
+            await db.SaveChangesAsync();
+            var admins = await db.Users.AsNoTracking().Where(x => x.IsAdmin && x.Status != "suspended").Select(x => x.Email).ToListAsync();
+            var url = FollowUps.AppUrl(cfg);
+            foreach (var a in admins)
+                try
+                {
+                    await mail.SendAsync(a, $"T7 access request: {name}", FollowUps.NoticeHtml("Access request",
+                        $"{FollowUps.Enc(name)} ({FollowUps.Enc(e)}) asked for access to T7 Commissioning &amp; Start-Up on {FollowUps.DayTime(cfg, r.At)}.<br>Approve it with a role, or decline it, in Settings › Administration › People &amp; groups.",
+                        url, "Open Settings"));
+                }
+                catch (Exception x) { lf.CreateLogger("Access").LogError(x, "Access request email to {Email} failed", a); }
+            return Results.Ok(ReqDto(r, cfg));
+        });
+        g.MapPost("/requests/{email}", async (string email, DecideRequest req, AppDbContext db, AccessService access, IConfiguration cfg, IMailer mail, ILoggerFactory lf, HttpContext http) =>
+        {
+            if (!await access.IsAdminAsync(http.User)) return Results.Json(new { message = "Only the administrator answers access requests" }, statusCode: 403);
+            email = email.Trim().ToLowerInvariant();
+            var st = req.Status is "approved" or "declined" ? req.Status : null;
+            if (st == null) return Results.BadRequest(new { message = "Approve or decline" });
+            var open = await db.AccessRequests.Where(x => x.Email == email && x.Status == "pending").ToListAsync();
+            if (open.Count == 0) return Results.NotFound(new { message = "No request waiting from that person" });
+            foreach (var r in open) { r.Status = st; r.DecidedAt = DateTime.UtcNow; r.DecidedBy = http.User.Email(); }
+            await db.SaveChangesAsync();
+            var adminName = http.User.DisplayName();
+            try
+            {
+                await mail.SendAsync(email, st == "approved" ? "Your T7 access is approved" : "Your T7 access request",
+                    FollowUps.NoticeHtml(st == "approved" ? "You have access" : "Access request declined",
+                        st == "approved" ? $"{FollowUps.Enc(adminName)} approved your request. Sign in to open your workspace."
+                                         : $"{FollowUps.Enc(adminName)} declined your request. Contact them if you think this is wrong.",
+                        st == "approved" ? FollowUps.AppUrl(cfg) : null, "Sign in"));
+            }
+            catch (Exception x) { lf.CreateLogger("Access").LogError(x, "Access decision email to {Email} failed", email); }
+            return Results.NoContent();
+        });
+
         // ---- personal preferences (theme, board, cards, notifications) ----
         var me = app.MapGroup("/api/me").RequireAuthorization();
         me.MapGet("/prefs", async (AppDbContext db, HttpContext http) =>
@@ -115,6 +168,8 @@ public static partial class AccessEndpoints
             return Results.NoContent();
         });
     }
+
+    private static object ReqDto(AccessRequest r, IConfiguration cfg) => new { e = r.Email, n = r.Name, at = r.At.ToString("o"), day = FollowUps.DayTime(cfg, r.At), st = r.Status };
 
     internal static JsonElement Raw(string json) { using var d = JsonDocument.Parse(string.IsNullOrWhiteSpace(json) ? "{}" : json); return d.RootElement.Clone(); }
 
@@ -145,7 +200,7 @@ public static partial class AccessEndpoints
         return list;
     }
 
-    private static async Task<object> SnapshotAsync(AppDbContext db, Caller c)
+    private static async Task<object> SnapshotAsync(AppDbContext db, Caller c, IConfiguration cfg)
     {
         var all = await WorkspacesAsync(db);
         var vis = all.Where(w => c.IsAdmin || c.Managed.Contains(w.Id)).ToList();
@@ -156,6 +211,7 @@ public static partial class AccessEndpoints
         var groups = await db.Groups.AsNoTracking().OrderBy(x => x.SortOrder).ToListAsync();
         var groles = await db.GroupRoles.AsNoTracking().ToListAsync();
         var perms = await db.Permissions.AsNoTracking().ToListAsync();
+        var reqs = c.IsAdmin ? await db.AccessRequests.AsNoTracking().Where(x => x.Status == "pending").OrderBy(x => x.Id).ToListAsync() : [];
         var audit = await db.Audit.AsNoTracking().Where(x => c.IsAdmin || (x.WorkspaceId != null && visIds.Contains(x.WorkspaceId)))
             .OrderByDescending(x => x.Id).Take(300).ToListAsync();
 
@@ -190,6 +246,7 @@ public static partial class AccessEndpoints
             }),
             LOG = audit.Select(a => new { t = new DateTimeOffset(DateTime.SpecifyKind(a.At, DateTimeKind.Utc)).ToUnixTimeMilliseconds(), who = string.IsNullOrEmpty(a.ActorName) ? a.Actor : a.ActorName, m = a.Detail, ws = a.WorkspaceId }),
             PERM = new { M = permM, OV = permOv, reviewed = perms.Where(x => x.Role == Reviewed).Select(x => x.Permission).ToList() },
+            reqs = reqs.Select(r => new { e = r.Email, n = r.Name, at = r.At.ToString("o"), day = FollowUps.DayTime(cfg, r.At), st = r.Status }),
         };
     }
 

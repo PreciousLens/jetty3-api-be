@@ -20,6 +20,8 @@
   <ItemGroup>
     <!-- starting data (exported from the single-file app); loaded into SQL Server the first time the API starts -->
     <None Update="Data\seed.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- files the board refers to (e.g. 9 Dec Optimoor studies evidence); stored in StoredFiles on first start -->
+    <None Update="Data\files\**\*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

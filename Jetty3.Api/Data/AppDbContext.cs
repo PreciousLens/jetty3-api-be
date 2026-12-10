@@ -190,8 +190,32 @@ public class WorkspaceStateHistory
     public string UpdatedBy { get; set; } = "";
 }
 
+/// <summary>Someone without access (or whose access ended) asked the administrator for it from the home page.
+/// The administrator approves (with a role, saved with the directory) or declines it in Settings › People &amp; groups.</summary>
+public class AccessRequest
+{
+    public long Id { get; set; }
+    public string Email { get; set; } = "";
+    public string Name { get; set; } = "";
+    public DateTime At { get; set; } = DateTime.UtcNow;
+    /// <summary>pending | approved | declined</summary>
+    public string Status { get; set; } = "pending";
+    public DateTime? DecidedAt { get; set; }
+    public string DecidedBy { get; set; } = "";
+}
+
+/// <summary>One row per notification already sent (follow-up run, morning nudge, weekly summary), so nothing goes twice
+/// even with several API instances. Key examples: fu|j3|2026-12-10|evening, nudge|a@b.com|j3|2026-12-10.</summary>
+public class NotificationLog
+{
+    public string Key { get; set; } = "";
+    public DateTime SentAt { get; set; } = DateTime.UtcNow;
+}
+
 public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(options)
 {
+    public DbSet<AccessRequest> AccessRequests => Set<AccessRequest>();
+    public DbSet<NotificationLog> NotifyLog => Set<NotificationLog>();
     public DbSet<WorkspaceMember> Members => Set<WorkspaceMember>();
     public DbSet<AccessGroup> Groups => Set<AccessGroup>();
     public DbSet<GroupRole> GroupRoles => Set<GroupRole>();
@@ -209,6 +233,23 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
 
     protected override void OnModelCreating(ModelBuilder b)
     {
+        b.Entity<AccessRequest>(e =>
+        {
+            e.ToTable("AccessRequests");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Email).HasMaxLength(256);
+            e.Property(x => x.Name).HasMaxLength(256);
+            e.Property(x => x.Status).HasMaxLength(16);
+            e.Property(x => x.DecidedBy).HasMaxLength(256);
+            e.HasIndex(x => x.Email);
+        });
+        b.Entity<NotificationLog>(e =>
+        {
+            e.ToTable("NotificationLog");
+            e.HasKey(x => x.Key);
+            e.Property(x => x.Key).HasMaxLength(300);
+            e.HasIndex(x => x.SentAt);
+        });
         b.Entity<AppState>(e =>
         {
             e.ToTable("AppState");

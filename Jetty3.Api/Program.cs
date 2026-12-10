@@ -83,6 +83,11 @@ auth.AddPolicyScheme("Smart", "Entra ID or local token", o =>
 });
 builder.Services.AddAuthorization();
 builder.Services.AddScoped<AccessService>();
+// Cadence follow-up emails, nudges and notices (sent only once Mail:Host is set)
+builder.Services.AddSingleton<IMailer, SmtpMailer>();
+builder.Services.AddSingleton<NotifyQueue>();
+builder.Services.AddHostedService<FollowUpWorker>();
+builder.Services.AddHostedService<ChangeNotifyWorker>();
 // encrypts contractors' two-step secrets; on App Service the key ring is kept in the site's storage (shared by all instances)
 builder.Services.AddDataProtection().SetApplicationName("Jetty3.Api");
 
@@ -167,6 +172,7 @@ app.MapUserEndpoints();
 app.MapFileEndpoints();
 app.MapWorkspaceEndpoints();
 app.MapAccessEndpoints();
+app.MapCadenceEndpoints();
 app.MapFallback("/api/{**rest}", () => Results.NotFound());
 if (serveSpa)
     app.MapFallbackToFile("index.html"); // client-side routes → React

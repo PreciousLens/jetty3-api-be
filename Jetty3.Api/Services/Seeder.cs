@@ -28,6 +28,28 @@ public static class Seeder
         END
         """;
 
+    /// <summary>Files the agreed HTML build attaches to Cadence cards (Data/files/{id}). The board refers to them by these ids
+    /// (e.g. the 9 Dec Optimoor studies evidence); each is stored once.</summary>
+    private static readonly (string Id, string File, string Type)[] SeedFiles =
+    {
+        ("dec09-optimoor-msg", "LNG River Niger - Completed Optimoor Studies for Jetty 3 Dry Run.msg", "application/vnd.ms-outlook"),
+        ("dec09-optimoor-port", "Arrangement for LNG RIVER NIGER at Bonny Jetty 3 - PORTSIDE.pdf", "application/pdf"),
+        ("dec09-optimoor-stbd", "Arrangement for LNG RIVER NIGER at Bonny Jetty 3 - STBDSIDE.pdf", "application/pdf"),
+    };
+    private static async Task SeedFilesAsync(AppDbContext db, IWebHostEnvironment env, ILogger log)
+    {
+        foreach (var (id, file, type) in SeedFiles)
+        {
+            if (await db.Files.AnyAsync(x => x.Id == id)) continue;
+            var path = Path.Combine(env.ContentRootPath, "Data", "files", id, file);
+            if (!File.Exists(path)) { log.LogWarning("Seed file missing: {Path}", path); continue; }
+            var bytes = await File.ReadAllBytesAsync(path);
+            db.Files.Add(new StoredFile { Id = id, FileName = file, ContentType = type, Size = bytes.Length, Data = bytes, UploadedBy = "seed" });
+            await db.SaveChangesAsync();
+            log.LogInformation("Stored seed file {Name}", file);
+        }
+    }
+
     public static async Task RunAsync(IServiceProvider services)
     {
         using var scope = services.CreateScope();
@@ -42,8 +64,10 @@ public static class Seeder
             // EnsureCreated only builds a brand-new database; tables added later are created here (same as schema.sql)
             await db.Database.ExecuteSqlRawAsync(WorkspacesSql);
             await db.Database.ExecuteSqlRawAsync(RbacSetup.Sql);
+            await db.Database.ExecuteSqlRawAsync(NotifySetup.Sql);
         }
 
+        await SeedFilesAsync(db, env, log);
         if (await db.States.AnyAsync())
         {
             await RbacSetup.InitAsync(db, cfg, log);

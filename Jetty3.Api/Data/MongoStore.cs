@@ -1,0 +1,161 @@
+using System.Text.Json;
+using MongoDB.Bson;
+using MongoDB.Driver;
+
+namespace Jetty3.Api.Data;
+
+/// <summary>MongoDB Atlas store for Jetty3 (replaces SQL Server / EF Core).</summary>
+public sealed class MongoStore
+{
+    private readonly IMongoDatabase _db;
+    public MongoStore(IMongoDatabase db) => _db = db;
+
+    public IMongoCollection<AppState> States => _db.GetCollection<AppState>("appState");
+    public IMongoCollection<StateHistory> History => _db.GetCollection<StateHistory>("stateHistory");
+    public IMongoCollection<AppUser> Users => _db.GetCollection<AppUser>("users");
+    public IMongoCollection<StoredFile> Files => _db.GetCollection<StoredFile>("storedFiles");
+    public IMongoCollection<Workspace> Workspaces => _db.GetCollection<Workspace>("workspaces");
+    public IMongoCollection<WorkspaceMember> Members => _db.GetCollection<WorkspaceMember>("workspaceMembers");
+    public IMongoCollection<AccessGroup> Groups => _db.GetCollection<AccessGroup>("accessGroups");
+    public IMongoCollection<GroupRole> GroupRoles => _db.GetCollection<GroupRole>("groupRoles");
+    public IMongoCollection<WorkspaceModule> Modules => _db.GetCollection<WorkspaceModule>("workspaceModules");
+    public IMongoCollection<RolePermission> Permissions => _db.GetCollection<RolePermission>("rolePermissions");
+    public IMongoCollection<AuditEntry> Audit => _db.GetCollection<AuditEntry>("auditLog");
+    public IMongoCollection<UserPref> Prefs => _db.GetCollection<UserPref>("userPrefs");
+    public IMongoCollection<WorkspaceState> WsStates => _db.GetCollection<WorkspaceState>("workspaceStates");
+    public IMongoCollection<WorkspaceStateHistory> WsHistory => _db.GetCollection<WorkspaceStateHistory>("workspaceStateHistory");
+    public IMongoCollection<AccessRequest> AccessRequests => _db.GetCollection<AccessRequest>("accessRequests");
+    public IMongoCollection<NotificationLog> NotifyLog => _db.GetCollection<NotificationLog>("notificationLog");
+    private IMongoCollection<SeqCounter> Counters => _db.GetCollection<SeqCounter>("counters");
+
+    public async Task PingAsync(CancellationToken ct = default) =>
+        await _db.Client.GetDatabase("admin").RunCommandAsync((Command<BsonDocument>)"{ping:1}", cancellationToken: ct);
+
+    public async Task EnsureIndexesAsync(CancellationToken ct = default)
+    {
+        await Members.Indexes.CreateOneAsync(new CreateIndexModel<WorkspaceMember>(
+            Builders<WorkspaceMember>.IndexKeys.Ascending(x => x.Email)), cancellationToken: ct);
+        // stateHistory / counters use numeric _id — do not create a descending _id index (Atlas rejects it).
+        await WsHistory.Indexes.CreateOneAsync(new CreateIndexModel<WorkspaceStateHistory>(
+            Builders<WorkspaceStateHistory>.IndexKeys.Ascending(x => x.WorkspaceId).Ascending(x => x.Id)), cancellationToken: ct);
+        await Audit.Indexes.CreateOneAsync(new CreateIndexModel<AuditEntry>(
+            Builders<AuditEntry>.IndexKeys.Descending(x => x.At)), cancellationToken: ct);
+        await AccessRequests.Indexes.CreateOneAsync(new CreateIndexModel<AccessRequest>(
+            Builders<AccessRequest>.IndexKeys.Ascending(x => x.Email)), cancellationToken: ct);
+    }
+
+    public async Task<long> NextIdAsync(string name, CancellationToken ct = default)
+    {
+        var opts = new FindOneAndUpdateOptions<SeqCounter> { IsUpsert = true, ReturnDocument = ReturnDocument.After };
+        var doc = await Counters.FindOneAndUpdateAsync(
+            Builders<SeqCounter>.Filter.Eq(x => x.Id, name),
+            Builders<SeqCounter>.Update.Inc(x => x.Seq, 1L),
+            opts, ct);
+        return doc.Seq;
+    }
+
+    /// <summary>Load Jetty 3 app state; migrates legacy seed shape ({ data: object }) to { json: string }.</summary>
+    public async Task<AppState?> GetAppStateAsync(CancellationToken ct = default)
+    {
+        var raw = await _db.GetCollection<BsonDocument>("appState").Find(Builders<BsonDocument>.Filter.Eq("_id", 1)).FirstOrDefaultAsync(ct);
+        if (raw == null) return null;
+        if (raw.Contains("json") && raw["json"].IsString)
+            return new AppState
+            {
+                Id = 1,
+                Json = raw["json"].AsString,
+                Version = raw.GetValue("version", 1).ToInt32(),
+                UpdatedAt = raw.GetValue("updatedAt", DateTime.UtcNow).ToUniversalTime(),
+                UpdatedBy = raw.GetValue("updatedBy", "").AsString,
+            };
+        if (raw.Contains("data") && raw["data"].IsBsonDocument)
+        {
+            var json = raw["data"].ToJson(new MongoDB.Bson.IO.JsonWriterSettings { OutputMode = MongoDB.Bson.IO.JsonOutputMode.RelaxedExtendedJson });
+            // Prefer System.Text.Json round-trip for API consumers
+            try { json = JsonSerializer.Serialize(JsonSerializer.Deserialize<JsonElement>(json)); } catch { /* keep bson json */ }
+            var s = new AppState
+            {
+                Id = 1,
+                Json = json,
+                Version = raw.GetValue("version", 1).ToInt32(),
+                UpdatedAt = raw.GetValue("updatedAt", DateTime.UtcNow).ToUniversalTime(),
+                UpdatedBy = raw.GetValue("updatedBy", "").AsString,
+            };
+            await ReplaceAppStateAsync(s, expectedVersion: null, ct);
+            return s;
+        }
+        return null;
+    }
+
+    public Task ReplaceAppStateAsync(AppState s, int? expectedVersion, CancellationToken ct = default)
+    {
+        var filter = expectedVersion is int v
+            ? Builders<AppState>.Filter.Eq(x => x.Id, 1) & Builders<AppState>.Filter.Eq(x => x.Version, v)
+            : Builders<AppState>.Filter.Eq(x => x.Id, 1);
+        return States.ReplaceOneAsync(filter, s, new ReplaceOptions { IsUpsert = expectedVersion == null }, ct);
+    }
+
+    /// <summary>Atomic version bump: returns null when expectedVersion did not match.</summary>
+    public async Task<AppState?> SaveAppStateIfVersionAsync(int expectedVersion, string json, string by, CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+        var update = Builders<AppState>.Update
+            .Set(x => x.Json, json)
+            .Set(x => x.Version, expectedVersion + 1)
+            .Set(x => x.UpdatedAt, now)
+            .Set(x => x.UpdatedBy, by);
+        var filter = Builders<AppState>.Filter.Eq(x => x.Id, 1) & Builders<AppState>.Filter.Eq(x => x.Version, expectedVersion);
+        var opts = new FindOneAndUpdateOptions<AppState> { ReturnDocument = ReturnDocument.After, IsUpsert = false };
+        return await States.FindOneAndUpdateAsync(filter, update, opts, ct);
+    }
+
+    public async Task<WorkspaceState?> SaveWsStateIfVersionAsync(string ws, int expectedVersion, string json, string by, CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+        var update = Builders<WorkspaceState>.Update
+            .Set(x => x.Json, json)
+            .Set(x => x.Version, expectedVersion + 1)
+            .Set(x => x.UpdatedAt, now)
+            .Set(x => x.UpdatedBy, by);
+        var filter = Builders<WorkspaceState>.Filter.Eq(x => x.WorkspaceId, ws) & Builders<WorkspaceState>.Filter.Eq(x => x.Version, expectedVersion);
+        var opts = new FindOneAndUpdateOptions<WorkspaceState> { ReturnDocument = ReturnDocument.After, IsUpsert = false };
+        return await WsStates.FindOneAndUpdateAsync(filter, update, opts, ct);
+    }
+
+    public async Task InsertHistoryAsync(StateHistory h, CancellationToken ct = default)
+    {
+        if (h.Id == 0) h.Id = await NextIdAsync("stateHistory", ct);
+        await History.InsertOneAsync(h, cancellationToken: ct);
+    }
+
+    public async Task InsertWsHistoryAsync(WorkspaceStateHistory h, CancellationToken ct = default)
+    {
+        if (h.Id == 0) h.Id = await NextIdAsync("workspaceStateHistory", ct);
+        await WsHistory.InsertOneAsync(h, cancellationToken: ct);
+    }
+
+    public async Task InsertAuditAsync(AuditEntry e, CancellationToken ct = default)
+    {
+        if (e.Id == 0) e.Id = await NextIdAsync("auditLog", ct);
+        await Audit.InsertOneAsync(e, cancellationToken: ct);
+    }
+
+    public async Task InsertAccessRequestAsync(AccessRequest r, CancellationToken ct = default)
+    {
+        if (r.Id == 0) r.Id = await NextIdAsync("accessRequests", ct);
+        await AccessRequests.InsertOneAsync(r, cancellationToken: ct);
+    }
+
+    public async Task UpsertUserAsync(AppUser u, CancellationToken ct = default)
+    {
+        u.Email = u.Email.Trim().ToLowerInvariant();
+        await Users.ReplaceOneAsync(x => x.Email == u.Email, u, new ReplaceOptions { IsUpsert = true }, ct);
+    }
+
+    public async Task UpsertMemberAsync(WorkspaceMember m, CancellationToken ct = default)
+    {
+        m.Email = m.Email.Trim().ToLowerInvariant();
+        m.EnsureId();
+        await Members.ReplaceOneAsync(x => x.Id == m.Id, m, new ReplaceOptions { IsUpsert = true }, ct);
+    }
+}

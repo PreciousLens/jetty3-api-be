@@ -1,9 +1,9 @@
 using System.Net.Http.Json;
-using System.Text.Json.Serialization;
+using System.Text.Json;
 using Jetty3.Api.Data;
 using Jetty3.Api.Services;
 using Microsoft.AspNetCore.DataProtection;
-using Microsoft.EntityFrameworkCore;
+using MongoDB.Driver;
 
 namespace Jetty3.Api.Endpoints;
 
@@ -49,7 +49,7 @@ public static class AuthEndpoints
         // Partner / contractor accounts: username = e-mail, password set by the administrator in Settings › People.
         // With Auth:PartnerTwoFactor (on by default) the password alone gives a 5-minute ticket; the code from an
         // authenticator app then gives the real token. First sign-in: the app shows a QR code to set the authenticator up.
-        app.MapPost("/api/auth/local", async (LocalLoginRequest req, AccessService access, LocalTokenService tokens, IConfiguration cfg, AppDbContext db, IDataProtectionProvider dp) =>
+        app.MapPost("/api/auth/local", async (LocalLoginRequest req, AccessService access, LocalTokenService tokens, IConfiguration cfg, MongoStore db, IDataProtectionProvider dp) =>
         {
             if (!cfg.GetValue("Auth:EnablePartnerLogin", true)) return Results.NotFound();
             if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrEmpty(req.Password)) return Results.Unauthorized();
@@ -64,18 +64,18 @@ public static class AuthEndpoints
             if (u.TotpEnabled && u.TotpSecret != null) return Results.Ok(new { mfa = "code", ticket });
             // not set up yet (or reset by the administrator): a new secret, kept encrypted until the first code proves it
             var secret = Totp.NewSecret();
-            var tracked = await db.Users.FirstAsync(x => x.Email == u.Email);
+            var tracked = await db.Users.Find(x => x.Email == u.Email).FirstAsync();
             tracked.TotpSecret = dp.CreateProtector("Jetty3.Totp").Protect(secret); tracked.TotpEnabled = false; tracked.TotpLastStep = 0;
-            await db.SaveChangesAsync();
+            await db.UpsertUserAsync(tracked);
             var issuer = cfg["App:Name"] ?? "T7 Commissioning & Start-Up";
             return Results.Ok(new { mfa = "setup", ticket, secret, uri = Totp.Uri(issuer, u.Email, secret) });
         }).AllowAnonymous().RequireRateLimiting("login");
 
-        app.MapPost("/api/auth/local/2fa", async (TwoFactorRequest req, LocalTokenService tokens, IConfiguration cfg, AppDbContext db, IDataProtectionProvider dp) =>
+        app.MapPost("/api/auth/local/2fa", async (TwoFactorRequest req, LocalTokenService tokens, IConfiguration cfg, MongoStore db, IDataProtectionProvider dp) =>
         {
             var email = tokens.ReadMfaTicket(req.Ticket ?? "");
             if (email == null) return Results.Json(new { message = "That took too long. Sign in again." }, statusCode: 401);
-            var u = await db.Users.FirstOrDefaultAsync(x => x.Email == email && x.IsLocal);
+            var u = await db.Users.Find(x => x.Email == email && x.IsLocal).FirstOrDefaultAsync();
             if (u?.TotpSecret == null || u.Status == "suspended" || u.LockedUntil > DateTime.UtcNow) return Results.Unauthorized();
             string secret;
             try { secret = dp.CreateProtector("Jetty3.Totp").Unprotect(u.TotpSecret); } catch { return Results.Unauthorized(); }
@@ -84,19 +84,19 @@ public static class AuthEndpoints
             {
                 u.FailedLogins++;
                 if (u.FailedLogins >= 5) { u.LockedUntil = DateTime.UtcNow.AddMinutes(15); u.FailedLogins = 0; }
-                await db.SaveChangesAsync();
+                await db.UpsertUserAsync(u);
                 return Results.Json(new { message = "That code isn't right. Check the time on your phone and try the next code." }, statusCode: 401);
             }
             var firstTime = !u.TotpEnabled;
             u.TotpEnabled = true; u.TotpLastStep = step.Value; u.FailedLogins = 0;
-            if (firstTime) db.Audit.Add(new AuditEntry { Actor = u.Email, ActorName = u.DisplayName, Action = "2fa.setup", Detail = $"{(string.IsNullOrEmpty(u.DisplayName) ? u.Email : u.DisplayName)} set up two-step sign-in" });
-            await db.SaveChangesAsync();
+            if (firstTime) await db.InsertAuditAsync(new AuditEntry { Actor = u.Email, ActorName = u.DisplayName, Action = "2fa.setup", Detail = $"{(string.IsNullOrEmpty(u.DisplayName) ? u.Email : u.DisplayName)} set up two-step sign-in" });
+            await db.UpsertUserAsync(u);
             var (token, exp) = tokens.Issue(u.Email, u.DisplayName, "local", TimeSpan.FromHours(cfg.GetValue("Auth:LocalTokenHours", 12)));
             return Results.Ok(new { token, expiresAt = exp });
         }).AllowAnonymous().RequireRateLimiting("login");
 
-        // NLNG CAS: browser returns with a one-time ticket; validate server-side, then issue our JWT.
-        app.MapPost("/api/auth/cas", async (CasLoginRequest req, LocalTokenService tokens, IConfiguration cfg, IHttpClientFactory http) =>
+        // NLNG CAS: browser returns with a one-time ticket; validate server-side, upsert directory (admin + profile), then issue our JWT.
+        app.MapPost("/api/auth/cas", async (CasLoginRequest req, LocalTokenService tokens, IConfiguration cfg, IHttpClientFactory http, AccessService access) =>
         {
             var casId = cfg["Cas:ClientId"];
             var casSecret = cfg["Cas:ClientSecret"];
@@ -116,64 +116,111 @@ public static class AuthEndpoints
                 applicationId = casId,
                 applicationSecret = casSecret,
             });
-            var body = await res.Content.ReadFromJsonAsync<CasValidateResponse>();
-            if (!res.IsSuccessStatusCode || body is null || !body.IsValid || body.User is null)
+            await using var stream = await res.Content.ReadAsStreamAsync();
+            using var doc = await JsonDocument.ParseAsync(stream);
+            if (!res.IsSuccessStatusCode || !CasProfile.TryParse(doc.RootElement, out var profile) || profile == null)
                 return Results.Unauthorized();
 
-            var email = (body.User.Email ?? "").Trim().ToLowerInvariant();
+            var email = profile.Email;
             if (email.Length == 0) return Results.Unauthorized();
-            var name = string.IsNullOrWhiteSpace(body.User.DisplayName) ? email : body.User.DisplayName!.Trim();
-            // department and ref indicator come from NLNG sign-in when CAS sends them (they keep the directory up to date)
-            var extra = new Dictionary<string, string> { ["department"] = body.User.Department ?? "", ["ref_ind"] = body.User.RefInd ?? "" };
+            var name = profile.DisplayName.Length > 0 ? profile.DisplayName : email;
+
+            // Persist SSO profile immediately (fills empty dept/ref/name; promotes Access:Admin).
+            await access.SyncFromSsoAsync(email, profile.DisplayName, profile.Department, profile.RefInd, "cas");
+
+            var extra = new Dictionary<string, string>();
+            if (profile.Department.Length > 0) extra["department"] = profile.Department;
+            if (profile.RefInd.Length > 0) extra["ref_ind"] = profile.RefInd;
             var (token, exp) = tokens.Issue(email, name, "cas", TimeSpan.FromHours(cfg.GetValue("Auth:LocalTokenHours", 12)), extra);
             return Results.Ok(new { token, expiresAt = exp, email, name });
         }).AllowAnonymous().RequireRateLimiting("login");
 
         // Development only: one-click sign-in without Entra ID / CAS. Never enabled in Production.
         if (devLoginEnabled)
-            app.MapPost("/api/auth/dev", (DevLoginRequest req, LocalTokenService tokens) =>
+            app.MapPost("/api/auth/dev", async (DevLoginRequest req, LocalTokenService tokens, AccessService access) =>
             {
                 var email = (req.Email ?? "").Trim().ToLowerInvariant();
                 if (email.Length == 0) return Results.BadRequest();
+                await access.SyncFromSsoAsync(email, email, null, null, "dev");
                 var (token, exp) = tokens.Issue(email, email, "dev", TimeSpan.FromHours(8));
                 return Results.Ok(new { token, expiresAt = exp });
             }).AllowAnonymous();
 
         // Who am I: role in every workspace I can see (roles), whether I'm the administrator, and my own preferences.
         // role / canEdit / isOwner describe Jetty 3, as before. Every call also refreshes the directory from the sign-in.
-        app.MapGet("/api/me", async (HttpContext http, AccessService access, AppDbContext db) =>
+        app.MapGet("/api/me", async (HttpContext http, AccessService access, MongoStore db) =>
         {
             await access.TouchAsync(http.User);
             var roles = await access.RolesAsync(http.User);
             var isAdmin = await access.IsAdminAsync(http.User);
             var j3 = roles.GetValueOrDefault(Ws.Jetty3);
-            var prefs = await db.Prefs.AsNoTracking().FirstOrDefaultAsync(x => x.Email == http.User.Email());
-            var self = await db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Email == http.User.Email());
-            var admin = await db.Users.AsNoTracking().Where(x => x.IsAdmin).Select(x => new { x.Email, x.DisplayName }).FirstOrDefaultAsync();
+            var myEmail = http.User.Email();
+            var prefs = await db.Prefs.Find(x => x.Email == myEmail).FirstOrDefaultAsync();
+            var self = await db.Users.Find(x => x.Email == myEmail).FirstOrDefaultAsync();
+            var admin = await db.Users.Find(x => x.IsAdmin).FirstOrDefaultAsync();
             return Results.Ok(new
             {
                 email = http.User.Email(), name = http.User.DisplayName(), role = await access.RoleOfAsync(http.User),
                 canEdit = WsRoles.CanWrite(j3), isOwner = WsRoles.CanManage(j3), authType = http.User.AuthType(),
                 isAdmin, roles, prefs = AccessEndpoints.Raw(prefs?.Json ?? "{}"),
+                department = self?.Department ?? "",
+                refInd = self?.RefInd ?? "",
                 suspended = self?.Status == "suspended" || (self?.AccessEnds is { } end && end.Date < DateTime.UtcNow.Date),
                 adminName = admin == null ? "" : string.IsNullOrWhiteSpace(admin.DisplayName) ? AccessEndpoints.NameFromEmail(admin.Email) : admin.DisplayName,
             });
         }).RequireAuthorization();
     }
 
-    private sealed class CasValidateResponse
+    /// <summary>Reads NLNG CAS /cas/validate user payload with several possible field names.</summary>
+    private static class CasProfile
     {
-        [JsonPropertyName("isValid")] public bool IsValid { get; set; }
-        [JsonPropertyName("user")] public CasUser? User { get; set; }
-        [JsonPropertyName("errorMessage")] public string? ErrorMessage { get; set; }
-    }
-    private sealed class CasUser
-    {
-        [JsonPropertyName("userId")] public string? UserId { get; set; }
-        [JsonPropertyName("email")] public string? Email { get; set; }
-        [JsonPropertyName("displayName")] public string? DisplayName { get; set; }
-        /// <summary>Optional: only used if NLNG CAS returns them (IT to confirm the field names).</summary>
-        [JsonPropertyName("department")] public string? Department { get; set; }
-        [JsonPropertyName("refIndicator")] public string? RefInd { get; set; }
+        public sealed record Profile(string Email, string DisplayName, string Department, string RefInd);
+
+        public static bool TryParse(JsonElement root, out Profile? profile)
+        {
+            profile = null;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            if (root.TryGetProperty("isValid", out var iv) && iv.ValueKind == JsonValueKind.False) return false;
+            if (!root.TryGetProperty("user", out var user) || user.ValueKind != JsonValueKind.Object) return false;
+
+            var email = First(user, "email", "mail", "userPrincipalName", "upn");
+            if (email.Length == 0) email = First(user, "userId", "id");
+            email = email.Trim().ToLowerInvariant();
+            if (!email.Contains('@')) return false;
+
+            var name = First(user, "displayName", "name", "fullName", "givenName");
+            var dept = First(user, "department", "departmentName", "dept", "division", "organisation", "organization");
+            var refInd = First(user, "refIndicator", "refInd", "ref_ind", "ref", "employeeId", "staffId", "personnelNumber");
+
+            profile = new Profile(email, name, dept, refInd);
+            return true;
+        }
+
+        private static string First(JsonElement obj, params string[] names)
+        {
+            foreach (var n in names)
+            {
+                if (!obj.TryGetProperty(n, out var p)) continue;
+                var s = p.ValueKind switch
+                {
+                    JsonValueKind.String => p.GetString() ?? "",
+                    JsonValueKind.Number => p.ToString(),
+                    _ => "",
+                };
+                s = s.Trim();
+                if (s.Length > 0) return s;
+            }
+            // case-insensitive fallback
+            foreach (var prop in obj.EnumerateObject())
+            {
+                foreach (var n in names)
+                {
+                    if (!prop.Name.Equals(n, StringComparison.OrdinalIgnoreCase)) continue;
+                    var s = prop.Value.ValueKind == JsonValueKind.String ? (prop.Value.GetString() ?? "").Trim() : prop.Value.ToString().Trim();
+                    if (s.Length > 0) return s;
+                }
+            }
+            return "";
+        }
     }
 }

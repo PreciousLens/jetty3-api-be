@@ -1,12 +1,10 @@
 using System.Security.Claims;
 using Jetty3.Api.Data;
 using Microsoft.AspNetCore.Identity;
-using Microsoft.EntityFrameworkCore;
+using MongoDB.Driver;
 
 namespace Jetty3.Api.Services;
 
-/// <summary>Built-in permission defaults, in the same order as Settings › Roles &amp; permissions.
-/// Values are for Owner, Editor, Contributor, Viewer, Signatory. Changes are stored in RolePermissions.</summary>
 public static class PermissionCatalog
 {
     public record Perm(string Key, string Group, string Label, bool[] Defaults);
@@ -44,7 +42,6 @@ public static class PermissionCatalog
         new("ws.3", "Manage the workspace", "Archive the workspace", B(1,0,0,0,0)),
     };
     public static readonly Dictionary<string, Perm> ByKey = All.ToDictionary(x => x.Key);
-    /// <summary>Owners always manage their own workspace: these can't be switched off for the Owner.</summary>
     public static bool Locked(string key, string role) => role == WsRoles.Owner && key.StartsWith("ws.");
     public static bool Default(string key, string role)
     {
@@ -61,10 +58,7 @@ public static class Modules
     public static readonly string[] NewDefault = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs" };
 }
 
-/// <summary>Who may do what, per workspace.
-/// Resolution: Admin (app-wide) → the person's role in the workspace → their company group's role → no access.
-/// Suspended people have no access. Everything is read fresh per request (no cache), so changes apply at once.</summary>
-public class AccessService(AppDbContext db, IConfiguration cfg, ILogger<AccessService> log)
+public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessService> log)
 {
     private static readonly PasswordHasher<AppUser> Hasher = new();
     private readonly Dictionary<string, AppUser?> _users = new();
@@ -80,7 +74,7 @@ public class AccessService(AppDbContext db, IConfiguration cfg, ILogger<AccessSe
     private async Task<AppUser?> UserAsync(string email)
     {
         if (_users.TryGetValue(email, out var u)) return u;
-        u = await db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Email == email);
+        u = await db.Users.Find(x => x.Email == email).FirstOrDefaultAsync();
         _users[email] = u; return u;
     }
 
@@ -92,10 +86,8 @@ public class AccessService(AppDbContext db, IConfiguration cfg, ILogger<AccessSe
         return u is { IsAdmin: true } && u.Status != "suspended";
     }
 
-    /// <summary>The person's effective role in a workspace, or null for no access.</summary>
     public async Task<string?> RoleInAsync(ClaimsPrincipal user, string workspaceId) => (await RolesAsync(user)).GetValueOrDefault(workspaceId);
 
-    /// <summary>Effective role in every workspace the person can see (Admin sees all).</summary>
     public async Task<Dictionary<string, string>> RolesAsync(ClaimsPrincipal user)
     {
         var email = user.Email(); var res = new Dictionary<string, string>();
@@ -103,16 +95,16 @@ public class AccessService(AppDbContext db, IConfiguration cfg, ILogger<AccessSe
         await EnsureAdminAsync(user);
         var u = await UserAsync(email);
         if (u?.Status == "suspended" || (u?.AccessEnds is { } end && end.Date < DateTime.UtcNow.Date)) return res;
-        var all = await db.Workspaces.AsNoTracking().Select(x => x.Id).ToListAsync();
+        var all = await db.Workspaces.Find(FilterDefinition<Workspace>.Empty).Project(x => x.Id).ToListAsync();
         all.Insert(0, Ws.Jetty3);
         if (u is { IsAdmin: true }) { foreach (var w in all) res[w] = WsRoles.Admin; return res; }
-        var groups = await db.Groups.AsNoTracking().OrderBy(x => x.SortOrder).ToListAsync();
+        var groups = await db.Groups.Find(FilterDefinition<AccessGroup>.Empty).SortBy(x => x.SortOrder).ToListAsync();
         var mine = groups.Where(g => DomainMatches(email, g.Domains)).Select(g => g.Id).ToList();
         if (mine.Count > 0)
-            foreach (var gr in await db.GroupRoles.AsNoTracking().Where(x => mine.Contains(x.GroupId)).ToListAsync())
+            foreach (var gr in await db.GroupRoles.Find(x => mine.Contains(x.GroupId)).ToListAsync())
                 if (all.Contains(gr.WorkspaceId) && (!res.TryGetValue(gr.WorkspaceId, out var cur) || Rank(gr.Role) > Rank(cur))) res[gr.WorkspaceId] = gr.Role;
-        foreach (var m in await db.Members.AsNoTracking().Where(x => x.Email == email).ToListAsync())
-            if (all.Contains(m.WorkspaceId)) res[m.WorkspaceId] = m.Role; // a role set for the person beats the group's
+        foreach (var m in await db.Members.Find(x => x.Email == email).ToListAsync())
+            if (all.Contains(m.WorkspaceId)) res[m.WorkspaceId] = m.Role;
         return res;
     }
     private static int Rank(string r) => r switch { WsRoles.Owner => 5, WsRoles.Editor => 4, WsRoles.Contributor => 3, WsRoles.Signatory => 2, WsRoles.Viewer => 1, _ => 0 };
@@ -121,18 +113,16 @@ public class AccessService(AppDbContext db, IConfiguration cfg, ILogger<AccessSe
     public async Task<bool> CanEditAsync(ClaimsPrincipal user, string ws) => WsRoles.CanWrite(await RoleInAsync(user, ws));
     public async Task<bool> CanManageAsync(ClaimsPrincipal user, string ws) => WsRoles.CanManage(await RoleInAsync(user, ws));
 
-    /// <summary>Effective permission for a role in a workspace: workspace override → all-workspace setting → built-in default.</summary>
     public async Task<bool> AllowedAsync(string? role, string ws, string key)
     {
         if (role == null) return false;
         if (role == WsRoles.Admin || PermissionCatalog.Locked(key, role)) return true;
-        var rows = await db.Permissions.AsNoTracking().Where(x => x.Role == role && x.Permission == key && (x.Scope == ws || x.Scope == "*")).ToListAsync();
+        var rows = await db.Permissions.Find(x => x.Role == role && x.Permission == key && (x.Scope == ws || x.Scope == "*")).ToListAsync();
         var o = rows.FirstOrDefault(x => x.Scope == ws) ?? rows.FirstOrDefault(x => x.Scope == "*");
         return o?.Allowed ?? PermissionCatalog.Default(key, role);
     }
     public async Task<bool> AllowedAsync(ClaimsPrincipal user, string ws, string key) => await AllowedAsync(await RoleInAsync(user, ws), ws, key);
 
-    // ---- legacy helpers (Jetty 3 document, Editors & access) ----
     public async Task<string> RoleOfAsync(ClaimsPrincipal user)
     {
         var r = await RoleInAsync(user, Ws.Jetty3);
@@ -142,9 +132,6 @@ public class AccessService(AppDbContext db, IConfiguration cfg, ILogger<AccessSe
     public Task<bool> IsOwnerAsync(ClaimsPrincipal user) => CanManageAsync(user, Ws.Jetty3);
     public Task EnsureOwnerAsync(ClaimsPrincipal? user = null) => EnsureAdminAsync(user);
 
-    /// <summary>There is always an administrator. Every Access:Admin email (comma-separated) is promoted on every check
-    /// so configured admins are not stuck as Viewer if RBAC already initialised with someone else.
-    /// If none are set, the first NLNG single sign-on user becomes the administrator.</summary>
     public async Task EnsureAdminAsync(ClaimsPrincipal? user = null)
     {
         var admins = RbacSetup.AdminEmails(cfg);
@@ -155,60 +142,97 @@ public class AccessService(AppDbContext db, IConfiguration cfg, ILogger<AccessSe
         }
         if (admins.Count == 0)
         {
-            if (await db.Users.AnyAsync(x => x.IsAdmin)) return;
+            if (await db.Users.Find(x => x.IsAdmin).AnyAsync()) return;
             return;
         }
 
-        var changed = false;
         foreach (var initial in admins)
         {
-            var existing = await db.Users.FirstOrDefaultAsync(x => x.Email == initial);
+            var existing = await db.Users.Find(x => x.Email == initial).FirstOrDefaultAsync();
             if (existing is { IsAdmin: true }) continue;
-            if (existing != null) existing.IsAdmin = true;
-            else db.Users.Add(new AppUser { Email = initial, IsAdmin = true, Role = Roles.Owner, CreatedBy = "system" });
+            if (existing != null)
+            {
+                existing.IsAdmin = true;
+                await db.UpsertUserAsync(existing);
+            }
+            else
+                await db.UpsertUserAsync(new AppUser { Email = initial, IsAdmin = true, Role = Roles.Owner, CreatedBy = "system" });
             _users.Remove(initial);
-            changed = true;
             log.LogWarning("Administrator set to {Admin}", initial);
         }
-        if (!changed) return;
-        try { await db.SaveChangesAsync(); }
-        catch (DbUpdateException) { db.ChangeTracker.Clear(); }
     }
 
-    /// <summary>Keeps the directory in step with NLNG sign-in: the name and last sign-in are refreshed every time someone opens the app.</summary>
+    /// <summary>Create/update the directory row from SSO (CAS). Fills empty profile fields and promotes Access:Admin emails.</summary>
+    public Task SyncFromSsoAsync(string email, string? displayName, string? department, string? refInd, string createdBy = "sign-in")
+        => UpsertDirectoryAsync(email, displayName, department, refInd, createdBy);
+
     public async Task TouchAsync(ClaimsPrincipal user)
     {
         var email = user.Email(); if (email.Length == 0) return;
-        var name = user.DisplayName();
-        var dept = (user.FindFirstValue("department") ?? "").Trim();
-        var refInd = (user.FindFirstValue("ref_ind") ?? "").Trim();
-        var u = await db.Users.FirstOrDefaultAsync(x => x.Email == email);
-        if (u == null) db.Users.Add(new AppUser { Email = email, DisplayName = name == email ? "" : name, Department = dept, RefInd = refInd, Role = Roles.Viewer, CreatedBy = "sign-in", LastSeenAt = DateTime.UtcNow });
+        await UpsertDirectoryAsync(
+            email,
+            user.DisplayName(),
+            user.FindFirstValue("department"),
+            user.FindFirstValue("ref_ind"),
+            "sign-in");
+    }
+
+    private async Task UpsertDirectoryAsync(string email, string? displayName, string? department, string? refInd, string createdBy)
+    {
+        email = email.Trim().ToLowerInvariant();
+        if (email.Length == 0 || !email.Contains('@')) return;
+        var name = (displayName ?? "").Trim();
+        var dept = (department ?? "").Trim();
+        var refI = (refInd ?? "").Trim();
+        var admins = RbacSetup.AdminEmails(cfg);
+        var makeAdmin = admins.Contains(email);
+
+        var u = await db.Users.Find(x => x.Email == email).FirstOrDefaultAsync();
+        if (u == null)
+        {
+            await db.UpsertUserAsync(new AppUser
+            {
+                Email = email,
+                DisplayName = name.Length > 0 && !string.Equals(name, email, StringComparison.OrdinalIgnoreCase) ? name : "",
+                Department = dept,
+                RefInd = refI,
+                IsAdmin = makeAdmin,
+                Role = makeAdmin ? Roles.Owner : Roles.Viewer,
+                CreatedBy = createdBy,
+                LastSeenAt = DateTime.UtcNow,
+                Status = "active",
+            });
+        }
         else
         {
-            // full name, ref indicator and department follow NLNG sign-in; a department the administrator corrected is kept
-            if (name != email && !string.IsNullOrWhiteSpace(name) && u.DisplayName != name) u.DisplayName = name;
-            if (refInd.Length > 0) u.RefInd = refInd;
-            if (dept.Length > 0 && !u.DepartmentByAdmin) u.Department = dept;
-            u.LastSeenAt = DateTime.UtcNow;
+            var changed = false;
+            // Prefer SSO name when present; never wipe an existing name with blank/email-only.
+            if (name.Length > 0 && !string.Equals(name, email, StringComparison.OrdinalIgnoreCase) && u.DisplayName != name)
+            { u.DisplayName = name; changed = true; }
+            // Fill / refresh profile from SSO when CAS sends values (admin-corrected department is locked).
+            if (refI.Length > 0 && u.RefInd != refI) { u.RefInd = refI; changed = true; }
+            if (dept.Length > 0 && !u.DepartmentByAdmin && u.Department != dept) { u.Department = dept; changed = true; }
+            if (makeAdmin && !u.IsAdmin) { u.IsAdmin = true; changed = true; }
+            if (makeAdmin && u.Role != Roles.Owner) { u.Role = Roles.Owner; changed = true; }
+            u.LastSeenAt = DateTime.UtcNow; changed = true;
+            if (u.Status != "suspended") u.Status = "active";
+            if (changed) await db.UpsertUserAsync(u);
         }
-        try { await db.SaveChangesAsync(); } catch (DbUpdateException) { db.ChangeTracker.Clear(); }
         _users.Remove(email);
+        if (makeAdmin) log.LogInformation("SSO directory sync: {Email} isAdmin={Admin} dept={Dept} ref={Ref}", email, makeAdmin, dept, refI);
     }
 
     public async Task AuditAsync(ClaimsPrincipal user, string? ws, string action, string detail)
     {
-        db.Audit.Add(new AuditEntry { Actor = user.Email(), ActorName = user.DisplayName(), WorkspaceId = ws, Action = action, Detail = detail.Length > 2000 ? detail[..2000] : detail });
-        await db.SaveChangesAsync();
+        await db.InsertAuditAsync(new AuditEntry { Actor = user.Email(), ActorName = user.DisplayName(), WorkspaceId = ws, Action = action, Detail = detail.Length > 2000 ? detail[..2000] : detail });
     }
 
     public string HashPassword(AppUser u, string password) => Hasher.HashPassword(u, password);
 
-    /// <summary>Partner sign-in with lock-out after repeated failures.</summary>
     public async Task<AppUser?> VerifyLocalAsync(string email, string password)
     {
         email = email.Trim().ToLowerInvariant();
-        var u = await db.Users.FirstOrDefaultAsync(x => x.Email == email && x.IsLocal);
+        var u = await db.Users.Find(x => x.Email == email && x.IsLocal).FirstOrDefaultAsync();
         if (u == null || u.PasswordHash == null || u.Status == "suspended") return null;
         if (u.LockedUntil > DateTime.UtcNow) return null;
         var ok = Hasher.VerifyHashedPassword(u, u.PasswordHash, password);
@@ -216,12 +240,12 @@ public class AccessService(AppDbContext db, IConfiguration cfg, ILogger<AccessSe
         {
             u.FailedLogins++;
             if (u.FailedLogins >= 5) { u.LockedUntil = DateTime.UtcNow.AddMinutes(15); u.FailedLogins = 0; }
-            await db.SaveChangesAsync();
+            await db.UpsertUserAsync(u);
             return null;
         }
         if (ok == PasswordVerificationResult.SuccessRehashNeeded) u.PasswordHash = Hasher.HashPassword(u, password);
         u.FailedLogins = 0; u.LockedUntil = null;
-        await db.SaveChangesAsync();
+        await db.UpsertUserAsync(u);
         return u;
     }
 }

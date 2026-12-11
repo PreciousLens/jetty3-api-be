@@ -5,7 +5,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Jetty3.Api.Data;
 using Jetty3.Api.Services;
-using Microsoft.EntityFrameworkCore;
+using MongoDB.Driver;
 
 namespace Jetty3.Api.Endpoints;
 
@@ -20,9 +20,9 @@ public static partial class AccessEndpoints
     public record DecideRequest(string? Status);
 
     /// <summary>Staff sign in with single sign-on: their domain is in the All Staff group (nlng.com, nsml.com).</summary>
-    private static async Task<bool> IsStaffAsync(AppDbContext db, string email)
+    private static async Task<bool> IsStaffAsync(MongoStore db, string email)
     {
-        var doms = await db.Groups.AsNoTracking().Where(x => x.Id == "g-staff").Select(x => x.Domains).FirstOrDefaultAsync() ?? "nlng.com,nsml.com";
+        var doms = (await db.Groups.Find(x => x.Id == "g-staff").FirstOrDefaultAsync())?.Domains ?? "nlng.com,nsml.com";
         return AccessService.DomainMatches(email, doms);
     }
     private sealed record Caller(string Email, string Name, bool IsAdmin, HashSet<string> Managed);
@@ -43,77 +43,75 @@ public static partial class AccessEndpoints
     {
         var g = app.MapGroup("/api/access").RequireAuthorization();
 
-        g.MapGet("", async (AppDbContext db, AccessService access, IConfiguration cfg, HttpContext http) =>
+        g.MapGet("", async (MongoStore db, AccessService access, IConfiguration cfg, HttpContext http) =>
         {
             var c = await CallerAsync(db, access, http.User);
             if (!c.IsAdmin && c.Managed.Count == 0) return Results.Json(new { message = "Only the administrator and workspace owners manage access" }, statusCode: 403);
             return Results.Ok(await SnapshotAsync(db, c, cfg));
         });
 
-        g.MapPut("", async (JsonObject body, AppDbContext db, AccessService access, IConfiguration cfg, HttpContext http) =>
+        g.MapPut("", async (JsonObject body, MongoStore db, AccessService access, IConfiguration cfg, HttpContext http) =>
         {
             var c = await CallerAsync(db, access, http.User);
             if (!c.IsAdmin && c.Managed.Count == 0) return Results.Json(new { message = "Only the administrator and workspace owners manage access" }, statusCode: 403);
             try { await ApplyAsync(db, c, body); }
-            catch (Forbidden f) { db.ChangeTracker.Clear(); return Results.Json(new { message = f.Message }, statusCode: 403); }
-            catch (ArgumentException a) { db.ChangeTracker.Clear(); return Results.BadRequest(new { message = a.Message }); }
+            catch (Forbidden f) { return Results.Json(new { message = f.Message }, statusCode: 403); }
+            catch (ArgumentException a) { return Results.BadRequest(new { message = a.Message }); }
             return Results.Ok(await SnapshotAsync(db, c, cfg));
         });
 
-        g.MapGet("/audit", async (int? take, string? ws, AppDbContext db, AccessService access, HttpContext http) =>
+        g.MapGet("/audit", async (int? take, string? ws, MongoStore db, AccessService access, HttpContext http) =>
         {
             var c = await CallerAsync(db, access, http.User);
             if (!c.IsAdmin && (ws == null || !c.Managed.Contains(ws))) return Results.Json(new { message = "Not allowed" }, statusCode: 403);
-            var q = db.Audit.AsNoTracking();
-            if (ws != null) q = q.Where(x => x.WorkspaceId == ws);
-            return Results.Ok(await q.OrderByDescending(x => x.Id).Take(Math.Clamp(take ?? 500, 1, 5000))
-                .Select(x => new { at = x.At, actor = x.Actor, actorName = x.ActorName, workspaceId = x.WorkspaceId, action = x.Action, detail = x.Detail }).ToListAsync());
+            var filter = ws != null ? Builders<AuditEntry>.Filter.Eq(x => x.WorkspaceId, ws) : FilterDefinition<AuditEntry>.Empty;
+            var rows = await db.Audit.Find(filter).SortByDescending(x => x.Id).Limit(Math.Clamp(take ?? 500, 1, 5000)).ToListAsync();
+            return Results.Ok(rows.Select(x => new { at = x.At, actor = x.Actor, actorName = x.ActorName, workspaceId = x.WorkspaceId, action = x.Action, detail = x.Detail }));
         });
 
         // ---- contractor sign-in (administrator): temporary password, reset two-step ----
-        g.MapPost("/people/{email}/password", async (string email, PasswordRequest req, AppDbContext db, AccessService access, HttpContext http) =>
+        g.MapPost("/people/{email}/password", async (string email, PasswordRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
             if (!await access.IsAdminAsync(http.User)) return Results.Json(new { message = "Only the administrator can set passwords" }, statusCode: 403);
             email = email.Trim().ToLowerInvariant();
             if (await IsStaffAsync(db, email)) return Results.BadRequest(new { message = "NLNG and NSML staff sign in with single sign-on" });
             if ((req.Password ?? "").Length < 10) return Results.BadRequest(new { message = "Passwords need at least 10 characters" });
-            var u = await db.Users.FirstOrDefaultAsync(x => x.Email == email);
+            var u = await db.Users.Find(x => x.Email == email).FirstOrDefaultAsync();
             if (u == null) return Results.NotFound();
             u.IsLocal = true; u.PasswordHash = access.HashPassword(u, req.Password!); u.FailedLogins = 0; u.LockedUntil = null;
-            db.Audit.Add(new AuditEntry { Actor = http.User.Email(), ActorName = http.User.DisplayName(), Action = "person.password", Detail = $"Set a new temporary password for {(string.IsNullOrEmpty(u.DisplayName) ? email : u.DisplayName)}" });
-            await db.SaveChangesAsync();
+            await db.UpsertUserAsync(u);
+            await db.InsertAuditAsync(new AuditEntry { Actor = http.User.Email(), ActorName = http.User.DisplayName(), Action = "person.password", Detail = $"Set a new temporary password for {(string.IsNullOrEmpty(u.DisplayName) ? email : u.DisplayName)}" });
             return Results.NoContent();
         });
-        g.MapPost("/people/{email}/reset-2fa", async (string email, AppDbContext db, AccessService access, HttpContext http) =>
+        g.MapPost("/people/{email}/reset-2fa", async (string email, MongoStore db, AccessService access, HttpContext http) =>
         {
             if (!await access.IsAdminAsync(http.User)) return Results.Json(new { message = "Only the administrator can reset two-step sign-in" }, statusCode: 403);
             email = email.Trim().ToLowerInvariant();
-            var u = await db.Users.FirstOrDefaultAsync(x => x.Email == email);
+            var u = await db.Users.Find(x => x.Email == email).FirstOrDefaultAsync();
             if (u == null) return Results.NotFound();
             u.TotpSecret = null; u.TotpEnabled = false; u.TotpLastStep = 0;
-            db.Audit.Add(new AuditEntry { Actor = http.User.Email(), ActorName = http.User.DisplayName(), Action = "2fa.reset", Detail = $"Reset two-step sign-in for {(string.IsNullOrEmpty(u.DisplayName) ? email : u.DisplayName)}" });
-            await db.SaveChangesAsync();
+            await db.UpsertUserAsync(u);
+            await db.InsertAuditAsync(new AuditEntry { Actor = http.User.Email(), ActorName = http.User.DisplayName(), Action = "2fa.reset", Detail = $"Reset two-step sign-in for {(string.IsNullOrEmpty(u.DisplayName) ? email : u.DisplayName)}" });
             return Results.NoContent();
         });
 
         // ---- access requests: someone without access asks from the home page; the administrator approves or declines in Settings ----
-        g.MapGet("/request", async (AppDbContext db, IConfiguration cfg, HttpContext http) =>
+        g.MapGet("/request", async (MongoStore db, IConfiguration cfg, HttpContext http) =>
         {
             var e = http.User.Email();
-            var r = await db.AccessRequests.AsNoTracking().Where(x => x.Email == e).OrderByDescending(x => x.Id).FirstOrDefaultAsync();
+            var r = await db.AccessRequests.Find(x => x.Email == e).SortByDescending(x => x.Id).FirstOrDefaultAsync();
             return r == null ? Results.Ok((object?)null) : Results.Ok(ReqDto(r, cfg));
         });
-        g.MapPost("/request", async (AppDbContext db, IConfiguration cfg, IMailer mail, ILoggerFactory lf, HttpContext http) =>
+        g.MapPost("/request", async (MongoStore db, IConfiguration cfg, IMailer mail, ILoggerFactory lf, HttpContext http) =>
         {
             var e = http.User.Email(); if (e.Length == 0) return Results.BadRequest(new { message = "Sign in first" });
             var name = http.User.DisplayName(); if (string.IsNullOrWhiteSpace(name) || name == e) name = NameFromEmail(e);
-            var open = await db.AccessRequests.Where(x => x.Email == e && x.Status == "pending").ToListAsync();
+            var open = await db.AccessRequests.Find(x => x.Email == e && x.Status == "pending").ToListAsync();
             if (open.Count > 0) return Results.Ok(ReqDto(open[^1], cfg)); // already waiting: don't email the administrator again
             var r = new AccessRequest { Email = e, Name = name, At = DateTime.UtcNow, Status = "pending" };
-            db.AccessRequests.Add(r);
-            db.Audit.Add(new AuditEntry { Actor = e, ActorName = name, Action = "access.request", Detail = $"{name} ({e}) asked for access" });
-            await db.SaveChangesAsync();
-            var admins = await db.Users.AsNoTracking().Where(x => x.IsAdmin && x.Status != "suspended").Select(x => x.Email).ToListAsync();
+            await db.InsertAccessRequestAsync(r);
+            await db.InsertAuditAsync(new AuditEntry { Actor = e, ActorName = name, Action = "access.request", Detail = $"{name} ({e}) asked for access" });
+            var admins = (await db.Users.Find(x => x.IsAdmin && x.Status != "suspended").ToListAsync()).Select(x => x.Email).ToList();
             var url = FollowUps.AppUrl(cfg);
             foreach (var a in admins)
                 try
@@ -125,16 +123,19 @@ public static partial class AccessEndpoints
                 catch (Exception x) { lf.CreateLogger("Access").LogError(x, "Access request email to {Email} failed", a); }
             return Results.Ok(ReqDto(r, cfg));
         });
-        g.MapPost("/requests/{email}", async (string email, DecideRequest req, AppDbContext db, AccessService access, IConfiguration cfg, IMailer mail, ILoggerFactory lf, HttpContext http) =>
+        g.MapPost("/requests/{email}", async (string email, DecideRequest req, MongoStore db, AccessService access, IConfiguration cfg, IMailer mail, ILoggerFactory lf, HttpContext http) =>
         {
             if (!await access.IsAdminAsync(http.User)) return Results.Json(new { message = "Only the administrator answers access requests" }, statusCode: 403);
             email = email.Trim().ToLowerInvariant();
             var st = req.Status is "approved" or "declined" ? req.Status : null;
             if (st == null) return Results.BadRequest(new { message = "Approve or decline" });
-            var open = await db.AccessRequests.Where(x => x.Email == email && x.Status == "pending").ToListAsync();
+            var open = await db.AccessRequests.Find(x => x.Email == email && x.Status == "pending").ToListAsync();
             if (open.Count == 0) return Results.NotFound(new { message = "No request waiting from that person" });
-            foreach (var r in open) { r.Status = st; r.DecidedAt = DateTime.UtcNow; r.DecidedBy = http.User.Email(); }
-            await db.SaveChangesAsync();
+            foreach (var r in open)
+            {
+                r.Status = st; r.DecidedAt = DateTime.UtcNow; r.DecidedBy = http.User.Email();
+                await db.AccessRequests.ReplaceOneAsync(x => x.Id == r.Id, r);
+            }
             var adminName = http.User.DisplayName();
             try
             {
@@ -150,21 +151,19 @@ public static partial class AccessEndpoints
 
         // ---- personal preferences (theme, board, cards, notifications) ----
         var me = app.MapGroup("/api/me").RequireAuthorization();
-        me.MapGet("/prefs", async (AppDbContext db, HttpContext http) =>
+        me.MapGet("/prefs", async (MongoStore db, HttpContext http) =>
         {
-            var p = await db.Prefs.AsNoTracking().FirstOrDefaultAsync(x => x.Email == http.User.Email());
+            var myEmail = http.User.Email();
+            var p = await db.Prefs.Find(x => x.Email == myEmail).FirstOrDefaultAsync();
             return Results.Ok(Raw(p?.Json ?? "{}"));
         });
-        me.MapPut("/prefs", async (JsonElement body, AppDbContext db, HttpContext http) =>
+        me.MapPut("/prefs", async (JsonElement body, MongoStore db, HttpContext http) =>
         {
             if (body.ValueKind != JsonValueKind.Object) return Results.BadRequest(new { message = "Preferences must be an object" });
             var json = body.GetRawText();
             if (json.Length > 64 * 1024) return Results.BadRequest(new { message = "Preferences are too large" });
             var email = http.User.Email();
-            var p = await db.Prefs.FirstOrDefaultAsync(x => x.Email == email);
-            if (p == null) db.Prefs.Add(new UserPref { Email = email, Json = json });
-            else { p.Json = json; p.UpdatedAt = DateTime.UtcNow; }
-            await db.SaveChangesAsync();
+            await db.Prefs.ReplaceOneAsync(x => x.Email == email, new UserPref { Email = email, Json = json, UpdatedAt = DateTime.UtcNow }, new ReplaceOptions { IsUpsert = true });
             return Results.NoContent();
         });
     }
@@ -176,44 +175,45 @@ public static partial class AccessEndpoints
     internal static string NameFromEmail(string e) =>
         string.Join(' ', e.Split('@')[0].Split('.', '_').Where(x => x.Length > 0).Select(x => char.ToUpperInvariant(x[0]) + x[1..]));
 
-    internal static async Task<string> Jetty3TitleAsync(AppDbContext db)
+    internal static async Task<string> Jetty3TitleAsync(MongoStore db)
     {
         try
         {
-            var t = await db.Database.SqlQuery<string>($"SELECT JSON_VALUE(Json, '$.meta.title') AS Value FROM dbo.AppState WHERE Id = 1").FirstOrDefaultAsync();
+            var state = await db.GetAppStateAsync();
+            var t = state == null ? null : JsonNode.Parse(state.Json)?["meta"]?["title"] is JsonValue v && v.TryGetValue<string>(out var title) ? title : null;
             return string.IsNullOrWhiteSpace(t) ? "Jetty 3 Start-Up" : t;
         }
         catch { return "Jetty 3 Start-Up"; }
     }
 
-    private static async Task<Caller> CallerAsync(AppDbContext db, AccessService access, ClaimsPrincipal user)
+    private static async Task<Caller> CallerAsync(MongoStore db, AccessService access, ClaimsPrincipal user)
     {
         var roles = await access.RolesAsync(user);
         var isAdmin = await access.IsAdminAsync(user);
         return new Caller(user.Email(), user.DisplayName(), isAdmin, roles.Where(x => WsRoles.CanManage(x.Value)).Select(x => x.Key).ToHashSet());
     }
 
-    private static async Task<List<WsInfo>> WorkspacesAsync(AppDbContext db)
+    private static async Task<List<WsInfo>> WorkspacesAsync(MongoStore db)
     {
         var list = new List<WsInfo> { new(Ws.Jetty3, await Jetty3TitleAsync(db), "arm", -1) };
-        list.AddRange((await db.Workspaces.AsNoTracking().OrderBy(x => x.CreatedAt).ToListAsync()).Select(w => new WsInfo(w.Id, w.Name, string.IsNullOrEmpty(w.Icon) ? "plant" : w.Icon, w.Color)));
+        list.AddRange((await db.Workspaces.Find(FilterDefinition<Workspace>.Empty).SortBy(x => x.CreatedAt).ToListAsync()).Select(w => new WsInfo(w.Id, w.Name, string.IsNullOrEmpty(w.Icon) ? "plant" : w.Icon, w.Color)));
         return list;
     }
 
-    private static async Task<object> SnapshotAsync(AppDbContext db, Caller c, IConfiguration cfg)
+    private static async Task<object> SnapshotAsync(MongoStore db, Caller c, IConfiguration cfg)
     {
         var all = await WorkspacesAsync(db);
         var vis = all.Where(w => c.IsAdmin || c.Managed.Contains(w.Id)).ToList();
         var visIds = vis.Select(w => w.Id).ToHashSet();
-        var members = await db.Members.AsNoTracking().ToListAsync();
-        var mods = await db.Modules.AsNoTracking().ToListAsync();
-        var users = await db.Users.AsNoTracking().ToListAsync();
-        var groups = await db.Groups.AsNoTracking().OrderBy(x => x.SortOrder).ToListAsync();
-        var groles = await db.GroupRoles.AsNoTracking().ToListAsync();
-        var perms = await db.Permissions.AsNoTracking().ToListAsync();
-        var reqs = c.IsAdmin ? await db.AccessRequests.AsNoTracking().Where(x => x.Status == "pending").OrderBy(x => x.Id).ToListAsync() : [];
-        var audit = await db.Audit.AsNoTracking().Where(x => c.IsAdmin || (x.WorkspaceId != null && visIds.Contains(x.WorkspaceId)))
-            .OrderByDescending(x => x.Id).Take(300).ToListAsync();
+        var members = await db.Members.Find(FilterDefinition<WorkspaceMember>.Empty).ToListAsync();
+        var mods = await db.Modules.Find(FilterDefinition<WorkspaceModule>.Empty).ToListAsync();
+        var users = await db.Users.Find(FilterDefinition<AppUser>.Empty).ToListAsync();
+        var groups = await db.Groups.Find(FilterDefinition<AccessGroup>.Empty).SortBy(x => x.SortOrder).ToListAsync();
+        var groles = await db.GroupRoles.Find(FilterDefinition<GroupRole>.Empty).ToListAsync();
+        var perms = await db.Permissions.Find(FilterDefinition<RolePermission>.Empty).ToListAsync();
+        var reqs = c.IsAdmin ? await db.AccessRequests.Find(x => x.Status == "pending").SortBy(x => x.Id).ToListAsync() : new List<AccessRequest>();
+        var auditFilter = c.IsAdmin ? FilterDefinition<AuditEntry>.Empty : Builders<AuditEntry>.Filter.In(x => x.WorkspaceId, visIds);
+        var audit = await db.Audit.Find(auditFilter).SortByDescending(x => x.Id).Limit(300).ToListAsync();
 
         var permM = new Dictionary<string, Dictionary<string, bool>>();
         foreach (var p in PermissionCatalog.All)
@@ -252,7 +252,7 @@ public static partial class AccessEndpoints
 
     private static string Str(JsonNode? n, string key) => (n?[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : "")?.Trim() ?? "";
 
-    private static async Task ApplyAsync(AppDbContext db, Caller c, JsonObject body)
+    private static async Task ApplyAsync(MongoStore db, Caller c, JsonObject body)
     {
         var all = await WorkspacesAsync(db);
         var vis = all.Where(w => c.IsAdmin || c.Managed.Contains(w.Id)).ToDictionary(w => w.Id);
@@ -262,9 +262,16 @@ public static partial class AccessEndpoints
         void Need(bool ok, string why) { if (!ok) throw new Forbidden(why); }
         bool CanWs(string ws) => c.IsAdmin || c.Managed.Contains(ws);
 
-        var users = await db.Users.ToDictionaryAsync(x => x.Email);
-        var members = await db.Members.ToListAsync();
-        var modsAll = await db.Modules.ToListAsync();
+        // Nothing is written until every change has passed its checks (a rejected request changes nothing).
+        var dirtyUsers = new HashSet<AppUser>(); var dirtyMembers = new HashSet<WorkspaceMember>(); var goneMembers = new List<string>();
+        var newMods = new List<WorkspaceModule>(); var goneMods = new List<string>();
+        var dirtyGroups = new HashSet<AccessGroup>(); var goneGroups = new List<string>();
+        var dirtyGroupRoles = new HashSet<GroupRole>(); var goneGroupRoles = new List<string>();
+        var dirtyPerms = new HashSet<RolePermission>(); var gonePerms = new List<string>();
+
+        var users = (await db.Users.Find(FilterDefinition<AppUser>.Empty).ToListAsync()).ToDictionary(x => x.Email);
+        var members = await db.Members.Find(FilterDefinition<WorkspaceMember>.Empty).ToListAsync();
+        var modsAll = await db.Modules.Find(FilterDefinition<WorkspaceModule>.Empty).ToListAsync();
         string NameOf(string e) => users.TryGetValue(e, out var u) && !string.IsNullOrWhiteSpace(u.DisplayName) ? u.DisplayName : NameFromEmail(e);
 
         // ---------- people ----------
@@ -300,7 +307,7 @@ public static partial class AccessEndpoints
                         if (pw.Length < 10) throw new ArgumentException("Passwords need at least 10 characters");
                         u.IsLocal = true; u.PasswordHash = new Microsoft.AspNetCore.Identity.PasswordHasher<AppUser>().HashPassword(u, pw);
                     }
-                    db.Users.Add(u); users[email] = u;
+                    dirtyUsers.Add(u); users[email] = u;
                     log.Add((want.Keys.FirstOrDefault(x => !c.IsAdmin), "person.add", $"Added {(n.Length > 0 ? n : email)} ({email}) to the directory"));
                 }
                 else
@@ -313,7 +320,7 @@ public static partial class AccessEndpoints
                         if (stChanged && u.IsAdmin && st == "suspended") throw new ArgumentException("The administrator can't be suspended");
                         if (n.Length > 0) u.DisplayName = n;
                         if (d != u.Department) { u.Department = d; u.DepartmentByAdmin = true; } // sign-in won't overwrite a corrected department
-                        u.RefInd = rf; u.AccessEnds = exp; u.Status = st;
+                        u.RefInd = rf; u.AccessEnds = exp; u.Status = st; dirtyUsers.Add(u);
                         if (changed) log.Add((null, "person.update", $"Updated {NameOf(email)}'s details"));
                         if (stChanged) log.Add((null, "person.status", $"{NameOf(email)} {(st == "suspended" ? "suspended" : "reactivated")}"));
                     }
@@ -327,9 +334,9 @@ public static partial class AccessEndpoints
                     if (hv == wv) continue;
                     Need(CanWs(ws), "You can only change roles in a workspace you own");
                     if (hv == WsRoles.Owner || wv == WsRoles.Owner) Need(c.IsAdmin, "Only the administrator can change a workspace's Owner");
-                    if (wv == null) { db.Members.Remove(m!); members.Remove(m!); }
-                    else if (m == null) { m = new WorkspaceMember { WorkspaceId = ws, Email = email, Role = wv, UpdatedAt = now, UpdatedBy = c.Email }; db.Members.Add(m); members.Add(m); }
-                    else { m.Role = wv; m.UpdatedAt = now; m.UpdatedBy = c.Email; }
+                    if (wv == null) { goneMembers.Add(m!.Id); dirtyMembers.Remove(m); members.Remove(m); }
+                    else if (m == null) { m = new WorkspaceMember { WorkspaceId = ws, Email = email, Role = wv, UpdatedAt = now, UpdatedBy = c.Email }; dirtyMembers.Add(m); members.Add(m); }
+                    else { m.Role = wv; m.UpdatedAt = now; m.UpdatedBy = c.Email; dirtyMembers.Add(m); }
                     if (wv == WsRoles.Owner) newOwner[ws] = email;
                     log.Add((ws, "role", $"{NameOf(email)} · {wsName(ws)}: {wv ?? "default (follows their group)"}"));
                 }
@@ -345,10 +352,10 @@ public static partial class AccessEndpoints
                 if (owner.Length > 0 && owner != cur && !newOwner.ContainsKey(id) && members.All(x => !(x.WorkspaceId == id && x.Email == owner && x.Role == WsRoles.Owner)))
                 {
                     Need(c.IsAdmin, "Only the administrator can change a workspace's Owner");
-                    if (!users.ContainsKey(owner)) { if (!EmailRx().IsMatch(owner)) throw new ArgumentException("Pick the new Owner from the directory"); var nu = new AppUser { Email = owner, Role = Roles.Viewer, CreatedBy = c.Email }; db.Users.Add(nu); users[owner] = nu; }
+                    if (!users.ContainsKey(owner)) { if (!EmailRx().IsMatch(owner)) throw new ArgumentException("Pick the new Owner from the directory"); var nu = new AppUser { Email = owner, Role = Roles.Viewer, CreatedBy = c.Email }; dirtyUsers.Add(nu); users[owner] = nu; }
                     var m = members.FirstOrDefault(x => x.WorkspaceId == id && x.Email == owner);
-                    if (m == null) { m = new WorkspaceMember { WorkspaceId = id, Email = owner, Role = WsRoles.Owner, UpdatedAt = now, UpdatedBy = c.Email }; db.Members.Add(m); members.Add(m); }
-                    else { m.Role = WsRoles.Owner; m.UpdatedAt = now; m.UpdatedBy = c.Email; }
+                    if (m == null) { m = new WorkspaceMember { WorkspaceId = id, Email = owner, Role = WsRoles.Owner, UpdatedAt = now, UpdatedBy = c.Email }; dirtyMembers.Add(m); members.Add(m); }
+                    else { m.Role = WsRoles.Owner; m.UpdatedAt = now; m.UpdatedBy = c.Email; dirtyMembers.Add(m); }
                     newOwner[id] = owner;
                     log.Add((id, "owner", $"{wsName(id)}: Owner is now {NameOf(owner)}"));
                 }
@@ -362,8 +369,8 @@ public static partial class AccessEndpoints
                     {
                         var on = want.Contains(mod); if (on == have.Contains(mod)) continue;
                         Need(CanWs(id), "You can only switch modules in a workspace you own");
-                        if (on) db.Modules.Add(new WorkspaceModule { WorkspaceId = id, Module = mod });
-                        else db.Modules.Remove(modsAll.First(x => x.WorkspaceId == id && x.Module == mod));
+                        if (on) newMods.Add(new WorkspaceModule { WorkspaceId = id, Module = mod });
+                        else goneMods.Add(modsAll.First(x => x.WorkspaceId == id && x.Module == mod).Id);
                         log.Add((id, "module", $"{ModLabel[mod]} turned {(on ? "on" : "off")} in {wsName(id)}"));
                     }
                 }
@@ -371,13 +378,13 @@ public static partial class AccessEndpoints
         // one Owner per workspace: the previous Owner stays on as an Editor
         foreach (var (ws, email) in newOwner)
             foreach (var m in members.Where(x => x.WorkspaceId == ws && x.Role == WsRoles.Owner && x.Email != email))
-            { m.Role = WsRoles.Editor; m.UpdatedAt = now; m.UpdatedBy = c.Email; log.Add((ws, "role", $"{NameOf(m.Email)} · {wsName(ws)}: Editor (was Owner)")); }
+            { m.Role = WsRoles.Editor; m.UpdatedAt = now; m.UpdatedBy = c.Email; dirtyMembers.Add(m); log.Add((ws, "role", $"{NameOf(m.Email)} · {wsName(ws)}: Editor (was Owner)")); }
 
         // ---------- company groups ----------
         if (body["G"] is JsonArray gArr)
         {
-            var groups = await db.Groups.ToListAsync();
-            var groles = await db.GroupRoles.ToListAsync();
+            var groups = await db.Groups.Find(FilterDefinition<AccessGroup>.Empty).ToListAsync();
+            var groles = await db.GroupRoles.Find(FilterDefinition<GroupRole>.Empty).ToListAsync();
             var seen = new HashSet<string>();
             var order = 0;
             foreach (var gn in gArr)
@@ -391,16 +398,16 @@ public static partial class AccessEndpoints
                     Need(c.IsAdmin, "Only the administrator can add a group");
                     if (name.Length == 0) throw new ArgumentException("Give the group a name");
                     gr = new AccessGroup { Id = IdRx().IsMatch(id) ? id : "g" + Guid.NewGuid().ToString("N")[..10], Name = name, Domains = string.Join(',', doms), SortOrder = order };
-                    db.Groups.Add(gr); groups.Add(gr);
+                    dirtyGroups.Add(gr); groups.Add(gr);
                     log.Add((null, "group.add", $"Added the group {name} ({string.Join(", ", doms.Select(x => "@" + x))})"));
                 }
                 else if ((name.Length > 0 && name != gr.Name) || string.Join(',', doms) != gr.Domains)
                 {
                     Need(c.IsAdmin, "Only the administrator can change a group's name or domains");
-                    if (name.Length > 0) gr.Name = name; gr.Domains = string.Join(',', doms);
+                    if (name.Length > 0) gr.Name = name; gr.Domains = string.Join(',', doms); dirtyGroups.Add(gr);
                     log.Add((null, "group.update", $"Updated the group {gr.Name}"));
                 }
-                if (c.IsAdmin) gr.SortOrder = order;
+                if (c.IsAdmin) { gr.SortOrder = order; dirtyGroups.Add(gr); }
                 order++; seen.Add(gr.Id);
                 foreach (var ws in vis.Keys)
                 {
@@ -409,17 +416,17 @@ public static partial class AccessEndpoints
                     if (cur?.Role == wv) continue;
                     Need(CanWs(ws), "You can only change group defaults in a workspace you own");
                     if (wv != null && !WsRoles.ForGroups.Contains(wv)) throw new ArgumentException("A group can give Contributor or Viewer");
-                    if (wv == null) { db.GroupRoles.Remove(cur!); groles.Remove(cur!); }
-                    else if (cur == null) { cur = new GroupRole { GroupId = gr.Id, WorkspaceId = ws, Role = wv }; db.GroupRoles.Add(cur); groles.Add(cur); }
-                    else cur.Role = wv;
+                    if (wv == null) { goneGroupRoles.Add(cur!.Id); dirtyGroupRoles.Remove(cur); groles.Remove(cur); }
+                    else if (cur == null) { cur = new GroupRole { GroupId = gr.Id, WorkspaceId = ws, Role = wv }; dirtyGroupRoles.Add(cur); groles.Add(cur); }
+                    else { cur.Role = wv; dirtyGroupRoles.Add(cur); }
                     log.Add((ws, "group.role", $"{gr.Name} · {wsName(ws)}: {wv ?? "No access"}"));
                 }
             }
             if (c.IsAdmin)
                 foreach (var gr in groups.Where(x => !seen.Contains(x.Id)).ToList())
                 {
-                    db.GroupRoles.RemoveRange(groles.Where(x => x.GroupId == gr.Id));
-                    db.Groups.Remove(gr);
+                    foreach (var gro in groles.Where(x => x.GroupId == gr.Id)) { goneGroupRoles.Add(gro.Id); dirtyGroupRoles.Remove(gro); }
+                    goneGroups.Add(gr.Id); dirtyGroups.Remove(gr);
                     log.Add((null, "group.remove", $"Removed the group {gr.Name}"));
                 }
         }
@@ -427,7 +434,7 @@ public static partial class AccessEndpoints
         // ---------- permissions ----------
         if (body["PERM"] is JsonObject perm)
         {
-            var rows = await db.Permissions.ToListAsync();
+            var rows = await db.Permissions.Find(FilterDefinition<RolePermission>.Empty).ToListAsync();
             if (perm["M"] is JsonObject pm)
                 foreach (var p in PermissionCatalog.All)
                     foreach (var role in WsRoles.All)
@@ -438,9 +445,9 @@ public static partial class AccessEndpoints
                         var have = row?.Allowed ?? PermissionCatalog.Default(p.Key, role);
                         if (have == want) continue;
                         Need(c.IsAdmin, "Only the administrator can change the all-workspace permissions");
-                        if (want == PermissionCatalog.Default(p.Key, role)) { db.Permissions.Remove(row!); rows.Remove(row!); }
-                        else if (row == null) { row = new RolePermission { Scope = "*", Role = role, Permission = p.Key, Allowed = want }; db.Permissions.Add(row); rows.Add(row); }
-                        else row.Allowed = want;
+                        if (want == PermissionCatalog.Default(p.Key, role)) { gonePerms.Add(row!.Id); dirtyPerms.Remove(row); rows.Remove(row); }
+                        else if (row == null) { row = new RolePermission { Scope = "*", Role = role, Permission = p.Key, Allowed = want }; dirtyPerms.Add(row); rows.Add(row); }
+                        else { row.Allowed = want; dirtyPerms.Add(row); }
                         log.Add((null, "permission", $"All workspaces · {role}: “{p.Label}” turned {(want ? "on" : "off")}"));
                     }
             if (perm["OV"] is JsonObject ov)
@@ -459,9 +466,9 @@ public static partial class AccessEndpoints
                         bool? want = wantMap.TryGetValue(k, out var w) ? w : null;
                         if (row?.Allowed == want) continue;
                         Need(CanWs(ws), "You can only fine-tune permissions in a workspace you own");
-                        if (want == null) { db.Permissions.Remove(row!); rows.Remove(row!); log.Add((ws, "permission", $"{wsName(ws)} · {parts[1]}: “{p.Label}” follows all workspaces")); continue; }
-                        if (row == null) { row = new RolePermission { Scope = ws, Role = parts[1], Permission = parts[0], Allowed = want.Value }; db.Permissions.Add(row); rows.Add(row); }
-                        else row.Allowed = want.Value;
+                        if (want == null) { gonePerms.Add(row!.Id); dirtyPerms.Remove(row); rows.Remove(row); log.Add((ws, "permission", $"{wsName(ws)} · {parts[1]}: “{p.Label}” follows all workspaces")); continue; }
+                        if (row == null) { row = new RolePermission { Scope = ws, Role = parts[1], Permission = parts[0], Allowed = want.Value }; dirtyPerms.Add(row); rows.Add(row); }
+                        else { row.Allowed = want.Value; dirtyPerms.Add(row); }
                         log.Add((ws, "permission", $"{wsName(ws)} · {parts[1]}: “{p.Label}” turned {(want.Value ? "on" : "off")}"));
                     }
                 }
@@ -470,13 +477,25 @@ public static partial class AccessEndpoints
                     if (!rows.Any(x => x.Role == Reviewed && x.Permission == k))
                     {
                         Need(c.IsAdmin, "Only the administrator can review a new module's defaults");
-                        db.Permissions.Add(new RolePermission { Scope = "*", Role = Reviewed, Permission = k, Allowed = true });
+                        dirtyPerms.Add(new RolePermission { Scope = "*", Role = Reviewed, Permission = k, Allowed = true });
                         log.Add((null, "permission", $"Reviewed defaults for the new module “{ModLabel[k]}”"));
                     }
         }
 
+        // ---------- write: removals first, then upserts, then the audit trail ----------
+        if (goneMembers.Count > 0) await db.Members.DeleteManyAsync(x => goneMembers.Contains(x.Id));
+        if (goneMods.Count > 0) await db.Modules.DeleteManyAsync(x => goneMods.Contains(x.Id));
+        if (goneGroupRoles.Count > 0) await db.GroupRoles.DeleteManyAsync(x => goneGroupRoles.Contains(x.Id));
+        if (goneGroups.Count > 0) await db.Groups.DeleteManyAsync(x => goneGroups.Contains(x.Id));
+        if (gonePerms.Count > 0) await db.Permissions.DeleteManyAsync(x => gonePerms.Contains(x.Id));
+        var upsert = new ReplaceOptions { IsUpsert = true };
+        foreach (var u in dirtyUsers) await db.UpsertUserAsync(u);
+        foreach (var m in dirtyMembers) await db.UpsertMemberAsync(m);
+        foreach (var m in newMods) { m.EnsureId(); await db.Modules.ReplaceOneAsync(x => x.Id == m.Id, m, upsert); }
+        foreach (var gr in dirtyGroups) await db.Groups.ReplaceOneAsync(x => x.Id == gr.Id, gr, upsert);
+        foreach (var gr in dirtyGroupRoles) { gr.EnsureId(); await db.GroupRoles.ReplaceOneAsync(x => x.Id == gr.Id, gr, upsert); }
+        foreach (var p in dirtyPerms) { p.EnsureId(); await db.Permissions.ReplaceOneAsync(x => x.Id == p.Id, p, upsert); }
         foreach (var (ws, action, detail) in log)
-            db.Audit.Add(new AuditEntry { At = now, Actor = c.Email, ActorName = c.Name, WorkspaceId = ws, Action = action, Detail = detail.Length > 2000 ? detail[..2000] : detail });
-        await db.SaveChangesAsync();
+            await db.InsertAuditAsync(new AuditEntry { At = now, Actor = c.Email, ActorName = c.Name, WorkspaceId = ws, Action = action, Detail = detail.Length > 2000 ? detail[..2000] : detail });
     }
 }

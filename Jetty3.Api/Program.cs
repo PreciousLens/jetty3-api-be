@@ -6,14 +6,19 @@ using Jetty3.Api.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Identity.Web;
 using Microsoft.OpenApi;
+using MongoDB.Driver;
 
 var builder = WebApplication.CreateBuilder(args);
 var cfg = builder.Configuration;
 
-// ---------- OpenAPI / Swagger (Development) ----------
+// Render (and most PaaS) inject PORT; bind all interfaces.
+var port = Environment.GetEnvironmentVariable("PORT");
+if (!string.IsNullOrWhiteSpace(port))
+    builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+
+// ---------- OpenAPI / Swagger ----------
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(o =>
 {
@@ -38,13 +43,17 @@ builder.Services.AddSwaggerGen(o =>
     });
 });
 
-// ---------- database ----------
-builder.Services.AddDbContext<AppDbContext>(o =>
-    o.UseSqlServer(cfg.GetConnectionString("Default") ?? throw new InvalidOperationException("ConnectionStrings:Default is not set"),
-        sql => sql.EnableRetryOnFailure(3)));
+// ---------- MongoDB Atlas ----------
+var mongoUri = cfg.GetConnectionString("Mongo")
+    ?? cfg["MONGODB_URI"]
+    ?? Environment.GetEnvironmentVariable("MONGODB_URI")
+    ?? throw new InvalidOperationException("ConnectionStrings:Mongo (or MONGODB_URI) is not set");
+var mongoDbName = cfg["Mongo:Database"] ?? "Jetty3StartUp";
+builder.Services.AddSingleton<IMongoClient>(_ => new MongoClient(mongoUri));
+builder.Services.AddSingleton(sp => sp.GetRequiredService<IMongoClient>().GetDatabase(mongoDbName));
+builder.Services.AddSingleton<MongoStore>();
 
 // ---------- authentication ----------
-// "Smart" looks at the bearer token: our own tokens (partners, dev) go to "Local", everything else to Entra ID ("Entra").
 var entraEnabled = !string.IsNullOrWhiteSpace(cfg["AzureAd:ClientId"]);
 var devLogin = builder.Environment.IsDevelopment() && cfg.GetValue("Auth:EnableDevLogin", false);
 var localTokens = new LocalTokenService(cfg);
@@ -65,33 +74,25 @@ auth.AddPolicyScheme("Smart", "Entra ID or local token", o =>
             var handler = new JwtSecurityTokenHandler();
             try
             {
-                // If the bearer value isn't a valid JWT, JwtSecurityTokenHandler.ReadJwtToken throws.
-                // We must not let that surface as HTTP 500; treat it as an auth failure instead.
                 if (handler.CanReadToken(t))
                 {
                     var jwt = handler.ReadJwtToken(t);
                     if (jwt.Issuer == LocalTokenService.Issuer) return "Local";
                 }
             }
-            catch
-            {
-                // Ignore malformed token; let the underlying auth handler decide the final 401/403.
-            }
+            catch { /* malformed → Local/Entra decide */ }
         }
         return entraEnabled ? "Entra" : "Local";
     };
 });
 builder.Services.AddAuthorization();
 builder.Services.AddScoped<AccessService>();
-// Cadence follow-up emails, nudges and notices (sent only once Mail:Host is set)
 builder.Services.AddSingleton<IMailer, SmtpMailer>();
 builder.Services.AddSingleton<NotifyQueue>();
 builder.Services.AddHostedService<FollowUpWorker>();
 builder.Services.AddHostedService<ChangeNotifyWorker>();
-// encrypts contractors' two-step secrets; on App Service the key ring is kept in the site's storage (shared by all instances)
 builder.Services.AddDataProtection().SetApplicationName("Jetty3.Api");
 
-// ---------- hardening ----------
 builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = 429;
@@ -102,7 +103,7 @@ builder.Services.AddRateLimiter(o =>
 builder.Services.Configure<ForwardedHeadersOptions>(o =>
 {
     o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
-    o.KnownIPNetworks.Clear(); o.KnownProxies.Clear(); // behind IIS / App Gateway / reverse proxy on the company network
+    o.KnownIPNetworks.Clear(); o.KnownProxies.Clear();
 });
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o => o.MultipartBodyLengthLimit = cfg.GetValue("Files:MaxMB", 25) * 1024L * 1024L);
 builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = Math.Max(cfg.GetValue("State:MaxDocumentMB", 25), cfg.GetValue("Files:MaxMB", 25)) * 1024L * 1024L + 1_000_000);
@@ -128,14 +129,13 @@ if (!app.Environment.IsDevelopment())
     app.UseExceptionHandler();
     app.UseHsts();
 }
-if (cfg.GetValue("Https:Redirect", true)) app.UseHttpsRedirection();
+// Behind Render TLS terminator — don't force redirect inside the container.
+if (cfg.GetValue("Https:Redirect", false)) app.UseHttpsRedirection();
 app.Use(async (ctx, next) =>
 {
     var h = ctx.Response.Headers;
     h["X-Content-Type-Options"] = "nosniff";
     h["Referrer-Policy"] = "strict-origin-when-cross-origin";
-    // Settings (settings.html) is a self-contained page the app shows in a frame on the same site, so it may be framed by
-    // this site only and runs its own inline script. Everything else keeps the strict policy.
     if (ctx.Request.Path.Equals("/settings.html", StringComparison.OrdinalIgnoreCase))
     {
         h["X-Frame-Options"] = "SAMEORIGIN";
@@ -156,13 +156,17 @@ var serveSpa = Directory.Exists(webRoot);
 if (serveSpa)
 {
     app.UseDefaultFiles();
-    app.UseStaticFiles(); // React build lives in wwwroot when present
+    app.UseStaticFiles();
 }
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 
-app.MapGet("/healthz", async (AppDbContext db) => await db.Database.CanConnectAsync() ? Results.Ok("ok") : Results.Problem("database unreachable")).AllowAnonymous();
+app.MapGet("/healthz", async (MongoStore db) =>
+{
+    try { await db.PingAsync(); return Results.Ok("ok"); }
+    catch { return Results.Problem("database unreachable"); }
+}).AllowAnonymous();
 app.MapGet("/", () => swaggerEnabled
     ? Results.Redirect("/swagger")
     : Results.Ok(new { app = cfg["App:Name"] ?? "T7 Commissioning & Start-Up", health = "/healthz" })).AllowAnonymous();
@@ -175,7 +179,7 @@ app.MapAccessEndpoints();
 app.MapCadenceEndpoints();
 app.MapFallback("/api/{**rest}", () => Results.NotFound());
 if (serveSpa)
-    app.MapFallbackToFile("index.html"); // client-side routes → React
+    app.MapFallbackToFile("index.html");
 
 await Seeder.RunAsync(app.Services);
 app.Run();

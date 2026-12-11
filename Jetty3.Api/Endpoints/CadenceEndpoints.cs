@@ -20,7 +20,7 @@ public static class CadenceEndpoints
         var g = app.MapGroup("/api/cadence").RequireAuthorization();
 
         // ?fu=<token> → which workspace, action and person (the page is in the link: done | act | mine | board)
-        g.MapPost("/link", async (LinkRequest req, AppDbContext db, AccessService access, IDataProtectionProvider dp, HttpContext http) =>
+        g.MapPost("/link", async (LinkRequest req, MongoStore db, AccessService access, IDataProtectionProvider dp, HttpContext http) =>
         {
             FollowUps.Link? l;
             try { l = FollowUps.Read(dp, req.Token ?? ""); }
@@ -31,7 +31,7 @@ public static class CadenceEndpoints
             return Results.Ok(new { ws = l.W, id = l.I, by = l.B });
         });
 
-        g.MapPost("/respond", async (RespondRequest req, AppDbContext db, AccessService access, IDataProtectionProvider dp, IConfiguration cfg, NotifyQueue notify, HttpContext http) =>
+        g.MapPost("/respond", async (RespondRequest req, MongoStore db, AccessService access, IDataProtectionProvider dp, IConfiguration cfg, NotifyQueue notify, HttpContext http) =>
         {
             var ws = (req.Ws ?? "").Trim(); var id = (req.Id ?? "").Trim(); var by = (req.By ?? "").Trim(); var kind = (req.Kind ?? "").Trim();
             if (ws.Length == 0 || id.Length == 0 || kind is not ("done" or "date" or "upd" or "sup")) return Results.BadRequest(new { message = "Incomplete response" });
@@ -69,8 +69,7 @@ public static class CadenceEndpoints
             }, me);
             if (error != null || res == null) return Results.BadRequest(new { message = error ?? "Nothing changed" });
             if (saved is { } s) notify.Enqueue(ws, s.Before, s.After, me);
-            db.Audit.Add(new AuditEntry { Actor = me, ActorName = http.User.DisplayName(), WorkspaceId = ws, Action = "cadence.respond", Detail = $"{by}: {res.Title} · {FollowUps.Str(it0["title"])}" });
-            await db.SaveChangesAsync();
+            await db.InsertAuditAsync(new AuditEntry { Actor = me, ActorName = http.User.DisplayName(), WorkspaceId = ws, Action = "cadence.respond", Detail = $"{by}: {res.Title} · {FollowUps.Str(it0["title"])}" });
             return Results.Ok(new { msg = res.Msg, title = res.Title, sub = res.Sub });
         });
     }

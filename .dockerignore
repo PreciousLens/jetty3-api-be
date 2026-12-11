@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+**/.git/
+**/.vs/
+**/.idea/
+**/*.user
+**/*.md
+**/azure-pipelines.yml
+**/schema.sql
+**/.DS_Store

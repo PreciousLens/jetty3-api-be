@@ -1,0 +1,38 @@
+# Local / VPS Docker host for Jetty3 API (MongoDB Atlas + CAS via env).
+# Usage:
+#   cp .env.example .env   # fill secrets
+#   docker compose up -d --build
+#   curl http://localhost:8080/healthz
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: jetty3-api:latest
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ASPNETCORE_URLS: http://0.0.0.0:8080
+      ConnectionStrings__Mongo: ${ConnectionStrings__Mongo}
+      Mongo__Database: ${Mongo__Database:-Jetty3StartUp}
+      Cas__ClientId: ${Cas__ClientId}
+      Cas__ClientSecret: ${Cas__ClientSecret}
+      Cas__BaseUrl: ${Cas__BaseUrl}
+      Cas__AppName: ${Cas__AppName:-Jet 3 Start Up}
+      Cas__ServiceUrl: ${Cas__ServiceUrl}
+      Auth__LocalSigningKey: ${Auth__LocalSigningKey}
+      Access__Admin: ${Access__Admin:-daniel.memuletiwon@nlng.com,mieadonye.hart@nlng.com}
+      Access__InitialOwner: ${Access__InitialOwner:-daniel.memuletiwon@nlng.com}
+      Cors__Origins__0: ${Cors__Origins__0:-https://green-coast-08c0ec603.5.azurestaticapps.net}
+      App__PublicUrl: ${App__PublicUrl:-https://green-coast-08c0ec603.5.azurestaticapps.net}
+      Https__Redirect: "false"
+      Swagger__Enabled: ${Swagger__Enabled:-false}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 40s

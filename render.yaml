@@ -1,0 +1,43 @@
+# Render Blueprint — create/update the Jetty3 API Web Service.
+# Dashboard: New → Blueprint → connect Jetty-API-BE (or this backend repo).
+# Set secret env vars in the dashboard after first create (see RENDER.md).
+
+services:
+  - type: web
+    name: jetty3-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      - key: Mongo__Database
+        value: Jetty3StartUp
+      - key: Https__Redirect
+        value: "false"
+      - key: Swagger__Enabled
+        value: "false"
+      - key: Access__Admin
+        value: daniel.memuletiwon@nlng.com,mieadonye.hart@nlng.com
+      - key: Access__InitialOwner
+        value: daniel.memuletiwon@nlng.com
+      - key: Cas__ClientId
+        value: app_7c8bc9bc0bb649eabc936b1e86f9986e
+      - key: Cas__BaseUrl
+        value: https://nlng-mail-service-prd-f5atf5b4afdgcman.westeurope-01.azurewebsites.net
+      - key: Cas__AppName
+        value: Jet 3 Start Up
+      - key: Cas__ServiceUrl
+        value: https://green-coast-08c0ec603.5.azurestaticapps.net/
+      - key: Cors__Origins__0
+        value: https://green-coast-08c0ec603.5.azurestaticapps.net
+      - key: App__PublicUrl
+        value: https://green-coast-08c0ec603.5.azurestaticapps.net
+      - key: App__Name
+        value: T7 Commissioning & Start-Up
+      # Secrets — set in Render Dashboard (do not commit values):
+      # ConnectionStrings__Mongo  (or MONGODB_URI)
+      # Cas__ClientSecret
+      # Auth__LocalSigningKey  (>= 32 chars)

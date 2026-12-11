@@ -2,7 +2,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Jetty3.Api.Data;
 using Microsoft.AspNetCore.DataProtection;
-using Microsoft.EntityFrameworkCore;
+using MongoDB.Driver;
 
 namespace Jetty3.Api.Services;
 
@@ -43,9 +43,9 @@ public sealed class FollowUpWorker(IServiceProvider sp, IConfiguration cfg, IMai
             return;
         }
         using var scope = sp.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var db = scope.ServiceProvider.GetRequiredService<MongoStore>();
         var now = FollowUps.LocalNow(cfg); var today = FollowUps.Dn(DateOnly.FromDateTime(now)); var mins = now.Hour * 60 + now.Minute;
-        var prefs = await db.Prefs.AsNoTracking().ToDictionaryAsync(x => x.Email, x => x.Json, ct);
+        var prefs = (await db.Prefs.Find(FilterDefinition<UserPref>.Empty).ToListAsync(ct)).ToDictionary(x => x.Email, x => x.Json);
         var appUrl = FollowUps.AppUrl(cfg);
         var docs = new List<WorkspaceDocs.Doc>();
         foreach (var ws in await WorkspaceDocs.IdsAsync(db)) if (await WorkspaceDocs.ReadAsync(db, ws) is { } d) docs.Add(d);
@@ -65,15 +65,13 @@ public sealed class FollowUpWorker(IServiceProvider sp, IConfiguration cfg, IMai
     private static bool Due(int mins, int at) => mins >= at && mins - at <= 240;
 
     /// <summary>First instance to write the key sends; everyone else skips.</summary>
-    private static async Task<bool> ClaimAsync(AppDbContext db, string key, CancellationToken ct)
+    private static async Task<bool> ClaimAsync(MongoStore db, string key, CancellationToken ct)
     {
-        if (await db.NotifyLog.AnyAsync(x => x.Key == key, ct)) return false;
-        db.NotifyLog.Add(new NotificationLog { Key = key, SentAt = DateTime.UtcNow });
-        try { await db.SaveChangesAsync(ct); return true; }
-        catch (DbUpdateException) { db.ChangeTracker.Clear(); return false; }
+        try { await db.NotifyLog.InsertOneAsync(new NotificationLog { Key = key, SentAt = DateTime.UtcNow }, cancellationToken: ct); return true; }
+        catch (MongoWriteException e) when (e.WriteError.Category == ServerErrorCategory.DuplicateKey) { return false; }
     }
 
-    private async Task RunAsync(AppDbContext db, WorkspaceDocs.Doc d, FollowUps.Rules r, string mode, int today, Dictionary<string, string> prefs, string appUrl, CancellationToken ct)
+    private async Task RunAsync(MongoStore db, WorkspaceDocs.Doc d, FollowUps.Rules r, string mode, int today, Dictionary<string, string> prefs, string appUrl, CancellationToken ct)
     {
         var iso = FollowUps.Iso(today);
         if ((d.Data["meta"]?["fuSent"] as JsonArray)?.OfType<JsonObject>().Any(x => FollowUps.Str(x["day"]) == iso && FollowUps.Str(x["mode"]) == mode) == true) return;
@@ -104,7 +102,7 @@ public sealed class FollowUpWorker(IServiceProvider sp, IConfiguration cfg, IMai
     }
 
     /// <summary>07:00: today's actions, for people who switched on the morning nudge and chose email (Teams and text aren't connected yet).</summary>
-    private async Task NudgesAsync(AppDbContext db, WorkspaceDocs.Doc d, int today, Dictionary<string, string> prefs, string appUrl, CancellationToken ct)
+    private async Task NudgesAsync(MongoStore db, WorkspaceDocs.Doc d, int today, Dictionary<string, string> prefs, string appUrl, CancellationToken ct)
     {
         var iso = FollowUps.Iso(today); var ws = FollowUps.WsName(d.Data);
         var names = FollowUps.Items(d.Data).Where(it => FollowUps.St(it) != "update").SelectMany(FollowUps.Owners).Distinct();
@@ -125,7 +123,7 @@ public sealed class FollowUpWorker(IServiceProvider sp, IConfiguration cfg, IMai
     }
 
     /// <summary>Mondays 07:00: a summary of each workspace the person has actions in (open, overdue, due this week).</summary>
-    private async Task WeeklyAsync(AppDbContext db, List<WorkspaceDocs.Doc> docs, int today, Dictionary<string, string> prefs, string appUrl, CancellationToken ct)
+    private async Task WeeklyAsync(MongoStore db, List<WorkspaceDocs.Doc> docs, int today, Dictionary<string, string> prefs, string appUrl, CancellationToken ct)
     {
         foreach (var (email, json) in prefs)
         {
@@ -168,9 +166,9 @@ public sealed class ChangeNotifyWorker(IServiceProvider sp, NotifyQueue queue, I
         if (JsonNode.Parse(c.Before) is not JsonObject before || JsonNode.Parse(c.After) is not JsonObject after) return;
         var old = FollowUps.Items(before).GroupBy(x => FollowUps.Str(x["id"])).ToDictionary(g => g.Key, g => g.First());
         using var scope = sp.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-        var prefs = await db.Prefs.AsNoTracking().ToDictionaryAsync(x => x.Email, x => x.Json, ct);
-        var actorName = await db.Users.AsNoTracking().Where(x => x.Email == c.Actor).Select(x => x.DisplayName).FirstOrDefaultAsync(ct);
+        var db = scope.ServiceProvider.GetRequiredService<MongoStore>();
+        var prefs = (await db.Prefs.Find(FilterDefinition<UserPref>.Empty).ToListAsync(ct)).ToDictionary(x => x.Email, x => x.Json);
+        var actorName = (await db.Users.Find(x => x.Email == c.Actor).FirstOrDefaultAsync(ct))?.DisplayName;
         var who = string.IsNullOrWhiteSpace(actorName) ? (c.Actor.Contains('@') ? AccessNames.FromEmail(c.Actor) : c.Actor) : actorName;
         var appUrl = FollowUps.AppUrl(cfg); var ws = FollowUps.WsName(after);
         string Href(string id, string name) => $"{appUrl}/?fu={Uri.EscapeDataString(FollowUps.Token(dp, c.Ws, id, name))}&v=act";

@@ -3,7 +3,6 @@ using System.Security.Claims;
 using System.Text;
 using Jetty3.Api.Data;
 using Microsoft.AspNetCore.Identity;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 
 namespace Jetty3.Api.Services;

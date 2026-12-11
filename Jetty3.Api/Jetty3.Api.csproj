@@ -11,16 +11,16 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.15" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.15" />
     <PackageReference Include="Microsoft.Identity.Web" Version="4.18.0" />
+    <PackageReference Include="MongoDB.Driver" Version="3.14.1" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="10.3.1" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.15" />
   </ItemGroup>
 
   <ItemGroup>
-    <!-- starting data (exported from the single-file app); loaded into SQL Server the first time the API starts -->
+    <!-- starting data; loaded into MongoDB Atlas the first time the API starts against an empty DB -->
     <None Update="Data\seed.json" CopyToOutputDirectory="PreserveNewest" />
-    <!-- files the board refers to (e.g. 9 Dec Optimoor studies evidence); stored in StoredFiles on first start -->
+    <!-- seed attachments (e.g. Optimoor studies); stored in storedFiles on first start -->
     <None Update="Data\files\**\*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

@@ -1,47 +1,92 @@
+# Build + deploy Jetty API to Azure App Service on every push to Adonye-dev.
+# Mirrors SiteWatch BE: SC-DEV-COE INITIATIVES → Linux Web App.
 trigger:
 - Adonye-dev
 
 pool:
-  vmImage: 'windows-latest'
+  vmImage: 'ubuntu-latest'
 
 variables:
   project: 'Jetty3.Api/Jetty3.Api.csproj'
   buildConfiguration: 'Release'
-  artifactName: 'drop'
+  azureServiceConnection: 'SC-DEV-COE INITIATIVES'
+  webAppName: 'nlngjetty-api-dev-01'
+  webAppHostname: 'nlngjetty-api-dev-01-addvbcfkf8czeqeg.westeurope-01.azurewebsites.net'
 
-steps:
-- checkout: self
+stages:
+- stage: Build
+  displayName: Build .NET API
+  jobs:
+  - job: Build
+    steps:
+    - checkout: self
 
-# Temporary: confirms branch and files, remove once it works
-- script: |
-    echo Branch: $(Build.SourceBranch)
-    dir /s /b *.csproj
-  displayName: 'Debug - branch and project files'
+    - task: UseDotNet@2
+      displayName: Install .NET SDK 10
+      inputs:
+        packageType: 'sdk'
+        version: '10.x'
 
-- task: UseDotNet@2
-  displayName: 'Install .NET SDK'
-  inputs:
-    packageType: 'sdk'
-    version: '10.x'         # csproj targets net10.0
+    - task: DotNetCoreCLI@2
+      displayName: Restore
+      inputs:
+        command: 'restore'
+        projects: '$(project)'
 
-- task: DotNetCoreCLI@2
-  displayName: 'Restore'
-  inputs:
-    command: 'restore'
-    projects: '$(project)'
+    - task: DotNetCoreCLI@2
+      displayName: Publish
+      inputs:
+        command: 'publish'
+        publishWebProjects: false
+        projects: '$(project)'
+        arguments: '-c $(buildConfiguration) -o $(Build.ArtifactStagingDirectory)/publish'
+        zipAfterPublish: true
 
-- task: DotNetCoreCLI@2
-  displayName: 'Publish'
-  inputs:
-    command: 'publish'
-    publishWebProjects: false
-    projects: '$(project)'
-    arguments: '-c $(buildConfiguration) -o $(Build.ArtifactStagingDirectory)/publish'
-    zipAfterPublish: true
+    - publish: '$(Build.ArtifactStagingDirectory)/publish'
+      artifact: drop
 
-- task: PublishBuildArtifacts@1
-  displayName: 'Publish Artifact'
-  inputs:
-    PathtoPublish: '$(Build.ArtifactStagingDirectory)/publish'
-    ArtifactName: '$(artifactName)'
-    publishLocation: 'Container'
+- stage: Deploy
+  displayName: Deploy to App Service
+  dependsOn: Build
+  jobs:
+  - deployment: DeployWebApp
+    displayName: Deploy nlngjetty-api-dev-01
+    environment: dev
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebApp@1
+            displayName: Deploy ZIP to Web App
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              appType: 'webAppLinux'
+              appName: '$(webAppName)'
+              package: '$(Pipeline.Workspace)/drop/**/*.zip'
+
+- stage: HealthCheck
+  displayName: Health Check
+  dependsOn: Deploy
+  jobs:
+  - job: Test
+    steps:
+    - script: |
+        set -euo pipefail
+        APP_URL="https://$(webAppHostname)"
+        echo "Polling ${APP_URL}/healthz (max ~3 min)..."
+        OK=0
+        for i in $(seq 1 18); do
+          if curl -fsS --max-time 20 "${APP_URL}/healthz" | grep -qi ok; then
+            OK=1
+            echo "Healthy on attempt ${i}"
+            break
+          fi
+          echo "Attempt ${i}/18 not ready yet..."
+          sleep 10
+        done
+        if [ "${OK}" -ne 1 ]; then
+          echo "Health check failed"
+          curl -sS --max-time 20 "${APP_URL}/healthz" || true
+          exit 1
+        fi
+      displayName: Poll /healthz

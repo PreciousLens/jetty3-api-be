@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Jetty3.Api.Data;
 using Jetty3.Api.Services;
+using MongoDB.Bson;
 using MongoDB.Driver;
 
 namespace Jetty3.Api.Endpoints;
@@ -43,11 +44,15 @@ public static partial class AccessEndpoints
     {
         var g = app.MapGroup("/api/access").RequireAuthorization();
 
+        // Settings iframe expects exact keys P/G/WS/LOG/PERM (not camelCase).
+        static IResult AccessJson(object snapshot) =>
+            Results.Json(snapshot, new JsonSerializerOptions { PropertyNamingPolicy = null });
+
         g.MapGet("", async (MongoStore db, AccessService access, IConfiguration cfg, HttpContext http) =>
         {
             var c = await CallerAsync(db, access, http.User);
             if (!c.IsAdmin && c.Managed.Count == 0) return Results.Json(new { message = "Only the administrator and workspace owners manage access" }, statusCode: 403);
-            return Results.Ok(await SnapshotAsync(db, c, cfg));
+            return AccessJson(await SnapshotAsync(db, c, cfg));
         });
 
         g.MapPut("", async (JsonObject body, MongoStore db, AccessService access, IConfiguration cfg, HttpContext http) =>
@@ -57,15 +62,18 @@ public static partial class AccessEndpoints
             try { await ApplyAsync(db, c, body); }
             catch (Forbidden f) { return Results.Json(new { message = f.Message }, statusCode: 403); }
             catch (ArgumentException a) { return Results.BadRequest(new { message = a.Message }); }
-            return Results.Ok(await SnapshotAsync(db, c, cfg));
+            return AccessJson(await SnapshotAsync(db, c, cfg));
         });
 
         g.MapGet("/audit", async (int? take, string? ws, MongoStore db, AccessService access, HttpContext http) =>
         {
             var c = await CallerAsync(db, access, http.User);
             if (!c.IsAdmin && (ws == null || !c.Managed.Contains(ws))) return Results.Json(new { message = "Not allowed" }, statusCode: 403);
-            var filter = ws != null ? Builders<AuditEntry>.Filter.Eq(x => x.WorkspaceId, ws) : FilterDefinition<AuditEntry>.Empty;
-            var rows = await db.Audit.Find(filter).SortByDescending(x => x.Id).Limit(Math.Clamp(take ?? 500, 1, 5000)).ToListAsync();
+            var filter = Builders<AuditEntry>.Filter.Type(x => x.Id, BsonType.Int64);
+            if (ws != null) filter &= Builders<AuditEntry>.Filter.Eq(x => x.WorkspaceId, ws);
+            List<AuditEntry> rows;
+            try { rows = await db.Audit.Find(filter).SortByDescending(x => x.Id).Limit(Math.Clamp(take ?? 500, 1, 5000)).ToListAsync(); }
+            catch { rows = new List<AuditEntry>(); }
             return Results.Ok(rows.Select(x => new { at = x.At, actor = x.Actor, actorName = x.ActorName, workspaceId = x.WorkspaceId, action = x.Action, detail = x.Detail }));
         });
 
@@ -189,8 +197,14 @@ public static partial class AccessEndpoints
     private static async Task<Caller> CallerAsync(MongoStore db, AccessService access, ClaimsPrincipal user)
     {
         var roles = await access.RolesAsync(user);
-        var isAdmin = await access.IsAdminAsync(user);
+        var isAdmin = roles.Values.Any(r => r == WsRoles.Admin) || await access.IsAdminAsync(user);
         return new Caller(user.Email(), user.DisplayName(), isAdmin, roles.Where(x => WsRoles.CanManage(x.Value)).Select(x => x.Key).ToHashSet());
+    }
+
+    private static async Task<List<AuditEntry>> SafeAuditAsync(MongoStore db, FilterDefinition<AuditEntry> filter)
+    {
+        try { return await db.Audit.Find(filter).SortByDescending(x => x.Id).Limit(300).ToListAsync(); }
+        catch { return new List<AuditEntry>(); }
     }
 
     private static async Task<List<WsInfo>> WorkspacesAsync(MongoStore db)
@@ -205,15 +219,30 @@ public static partial class AccessEndpoints
         var all = await WorkspacesAsync(db);
         var vis = all.Where(w => c.IsAdmin || c.Managed.Contains(w.Id)).ToList();
         var visIds = vis.Select(w => w.Id).ToHashSet();
-        var members = await db.Members.Find(FilterDefinition<WorkspaceMember>.Empty).ToListAsync();
-        var mods = await db.Modules.Find(FilterDefinition<WorkspaceModule>.Empty).ToListAsync();
-        var users = await db.Users.Find(FilterDefinition<AppUser>.Empty).ToListAsync();
-        var groups = await db.Groups.Find(FilterDefinition<AccessGroup>.Empty).SortBy(x => x.SortOrder).ToListAsync();
-        var groles = await db.GroupRoles.Find(FilterDefinition<GroupRole>.Empty).ToListAsync();
-        var perms = await db.Permissions.Find(FilterDefinition<RolePermission>.Empty).ToListAsync();
-        var reqs = c.IsAdmin ? await db.AccessRequests.Find(x => x.Status == "pending").SortBy(x => x.Id).ToListAsync() : new List<AccessRequest>();
-        var auditFilter = c.IsAdmin ? FilterDefinition<AuditEntry>.Empty : Builders<AuditEntry>.Filter.In(x => x.WorkspaceId, visIds);
-        var audit = await db.Audit.Find(auditFilter).SortByDescending(x => x.Id).Limit(300).ToListAsync();
+        // Only Int64 _ids (counters). Legacy ObjectId seed rows break deserialization and used to 500 this whole endpoint.
+        var auditFilter = Builders<AuditEntry>.Filter.Type(x => x.Id, BsonType.Int64);
+        if (!c.IsAdmin) auditFilter &= Builders<AuditEntry>.Filter.In(x => x.WorkspaceId, visIds);
+
+        var membersTask = db.Members.Find(FilterDefinition<WorkspaceMember>.Empty).ToListAsync();
+        var modsTask = db.Modules.Find(FilterDefinition<WorkspaceModule>.Empty).ToListAsync();
+        var usersTask = db.Users.Find(FilterDefinition<AppUser>.Empty).ToListAsync();
+        var groupsTask = db.Groups.Find(FilterDefinition<AccessGroup>.Empty).SortBy(x => x.SortOrder).ToListAsync();
+        var grolesTask = db.GroupRoles.Find(FilterDefinition<GroupRole>.Empty).ToListAsync();
+        var permsTask = db.Permissions.Find(FilterDefinition<RolePermission>.Empty).ToListAsync();
+        var reqsTask = c.IsAdmin
+            ? db.AccessRequests.Find(x => x.Status == "pending").SortBy(x => x.Id).ToListAsync()
+            : Task.FromResult(new List<AccessRequest>());
+        var auditTask = SafeAuditAsync(db, auditFilter);
+
+        await Task.WhenAll(membersTask, modsTask, usersTask, groupsTask, grolesTask, permsTask, reqsTask, auditTask);
+        var members = await membersTask;
+        var mods = await modsTask;
+        var users = await usersTask;
+        var groups = await groupsTask;
+        var groles = await grolesTask;
+        var perms = await permsTask;
+        var reqs = await reqsTask;
+        var audit = await auditTask;
 
         var permM = new Dictionary<string, Dictionary<string, bool>>();
         foreach (var p in PermissionCatalog.All)
@@ -422,7 +451,8 @@ public static partial class AccessEndpoints
                     log.Add((ws, "group.role", $"{gr.Name} · {wsName(ws)}: {wv ?? "No access"}"));
                 }
             }
-            if (c.IsAdmin)
+            // Never wipe every group because the client sent an empty G (e.g. after a failed load).
+            if (c.IsAdmin && seen.Count > 0)
                 foreach (var gr in groups.Where(x => !seen.Contains(x.Id)).ToList())
                 {
                     foreach (var gro in groles.Where(x => x.GroupId == gr.Id)) { goneGroupRoles.Add(gro.Id); dirtyGroupRoles.Remove(gro); }

@@ -150,17 +150,23 @@ public static class AuthEndpoints
         // role / canEdit / isOwner describe Jetty 3, as before. Every call also refreshes the directory from the sign-in.
         app.MapGet("/api/me", async (HttpContext http, AccessService access, MongoStore db) =>
         {
-            await access.TouchAsync(http.User);
-            var roles = await access.RolesAsync(http.User);
-            var isAdmin = await access.IsAdminAsync(http.User);
-            var j3 = roles.GetValueOrDefault(Ws.Jetty3);
+            // Directory touch + roles in parallel with prefs/admin lookup (roles already loads the user row).
             var myEmail = http.User.Email();
-            var prefs = await db.Prefs.Find(x => x.Email == myEmail).FirstOrDefaultAsync();
-            var self = await db.Users.Find(x => x.Email == myEmail).FirstOrDefaultAsync();
-            var admin = await db.Users.Find(x => x.IsAdmin).FirstOrDefaultAsync();
+            var touchTask = access.TouchAsync(http.User);
+            var rolesTask = access.RolesAsync(http.User);
+            var prefsTask = db.Prefs.Find(x => x.Email == myEmail).FirstOrDefaultAsync();
+            var adminTask = db.Users.Find(x => x.IsAdmin).Project(x => new { x.Email, x.DisplayName }).FirstOrDefaultAsync();
+            await Task.WhenAll(touchTask, rolesTask, prefsTask, adminTask);
+            var roles = await rolesTask;
+            var prefs = await prefsTask;
+            var admin = await adminTask;
+            var isAdmin = roles.Values.Any(r => r == WsRoles.Admin);
+            var j3 = roles.GetValueOrDefault(Ws.Jetty3);
+            var self = await db.Users.Find(x => x.Email == myEmail).Project(x => new { x.Department, x.RefInd, x.Status, x.AccessEnds }).FirstOrDefaultAsync();
+            var role = j3 is WsRoles.Admin or WsRoles.Owner ? Roles.Owner : WsRoles.CanWrite(j3) ? Roles.Editor : Roles.Viewer;
             return Results.Ok(new
             {
-                email = http.User.Email(), name = http.User.DisplayName(), role = await access.RoleOfAsync(http.User),
+                email = myEmail, name = http.User.DisplayName(), role,
                 canEdit = WsRoles.CanWrite(j3), isOwner = WsRoles.CanManage(j3), authType = http.User.AuthType(),
                 isAdmin, roles, prefs = AccessEndpoints.Raw(prefs?.Json ?? "{}"),
                 department = self?.Department ?? "",

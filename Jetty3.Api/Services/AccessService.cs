@@ -214,8 +214,10 @@ public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessServ
             if (dept.Length > 0 && !u.DepartmentByAdmin && u.Department != dept) { u.Department = dept; changed = true; }
             if (makeAdmin && !u.IsAdmin) { u.IsAdmin = true; changed = true; }
             if (makeAdmin && u.Role != Roles.Owner) { u.Role = Roles.Owner; changed = true; }
-            u.LastSeenAt = DateTime.UtcNow; changed = true;
-            if (u.Status != "suspended") u.Status = "active";
+            if (u.Status != "suspended" && u.Status != "active") { u.Status = "active"; changed = true; }
+            // Touch last-seen at most every 5 minutes so /api/me stays a cheap read most of the time.
+            if (u.LastSeenAt is null || u.LastSeenAt < DateTime.UtcNow.AddMinutes(-5))
+            { u.LastSeenAt = DateTime.UtcNow; changed = true; }
             if (changed) await db.UpsertUserAsync(u);
         }
         _users.Remove(email);

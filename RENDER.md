@@ -8,7 +8,7 @@
 ## Create the service
 1. Push this backend repo to Azure DevOps / GitHub and connect it in [Render](https://dashboard.render.com).
 2. Use Blueprint (`render.yaml`) or **New → Web Service → Docker**, root = repo root containing `Dockerfile`.
-3. After first deploy, note the URL: `https://jetty3-api.onrender.com` (or your custom name).
+3. Live URL: `https://jetty3-api-be.onrender.com` (confirm in the Render dashboard if renamed).
 
 ## Required secret env vars (Dashboard → Environment)
 

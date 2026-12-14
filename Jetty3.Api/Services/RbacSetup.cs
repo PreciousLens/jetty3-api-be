@@ -58,9 +58,25 @@ public static class RbacSetup
         }
     }
 
+    /// <summary>Always ensure the default company groups exist (safe if already present).</summary>
+    public static async Task EnsureDefaultGroupsAsync(MongoStore db, IConfiguration cfg)
+    {
+        var staff = cfg["Access:StaffDomains"] ?? "nlng.com,nsml.com";
+        var contractors = cfg["Access:ContractorDomains"] ?? "";
+        await db.Groups.ReplaceOneAsync(x => x.Id == "g-staff", new AccessGroup { Id = "g-staff", Name = "All Staff", Domains = staff, SortOrder = 0 }, new ReplaceOptions { IsUpsert = true });
+        await db.Groups.ReplaceOneAsync(x => x.Id == "g-contractors", new AccessGroup { Id = "g-contractors", Name = "All contractors", Domains = contractors, SortOrder = 1 }, new ReplaceOptions { IsUpsert = true });
+        var gr = new GroupRole { GroupId = "g-staff", WorkspaceId = Ws.Jetty3, Role = WsRoles.Viewer };
+        gr.EnsureId();
+        await db.GroupRoles.ReplaceOneAsync(x => x.Id == gr.Id, gr, new ReplaceOptions { IsUpsert = true });
+    }
+
     public static async Task InitAsync(MongoStore db, IConfiguration cfg, ILogger log)
     {
-        if (await db.Groups.Find(FilterDefinition<AccessGroup>.Empty).AnyAsync()) return;
+        if (await db.Groups.Find(FilterDefinition<AccessGroup>.Empty).AnyAsync())
+        {
+            await EnsureDefaultGroupsAsync(db, cfg);
+            return;
+        }
         var now = DateTime.UtcNow;
         var admins = AdminEmails(cfg);
         var remove = Listed(cfg);
@@ -113,13 +129,7 @@ public static class RbacSetup
                     new WorkspaceModule { WorkspaceId = w.Id, Module = m, Id = WorkspaceModule.Key(w.Id, m) },
                     new ReplaceOptions { IsUpsert = true });
 
-        var staff = cfg["Access:StaffDomains"] ?? "nlng.com,nsml.com";
-        var contractors = cfg["Access:ContractorDomains"] ?? "";
-        await db.Groups.ReplaceOneAsync(x => x.Id == "g-staff", new AccessGroup { Id = "g-staff", Name = "All Staff", Domains = staff, SortOrder = 0 }, new ReplaceOptions { IsUpsert = true });
-        await db.Groups.ReplaceOneAsync(x => x.Id == "g-contractors", new AccessGroup { Id = "g-contractors", Name = "All contractors", Domains = contractors, SortOrder = 1 }, new ReplaceOptions { IsUpsert = true });
-        var gr = new GroupRole { GroupId = "g-staff", WorkspaceId = Ws.Jetty3, Role = WsRoles.Viewer };
-        gr.EnsureId();
-        await db.GroupRoles.ReplaceOneAsync(x => x.Id == gr.Id, gr, new ReplaceOptions { IsUpsert = true });
+        await EnsureDefaultGroupsAsync(db, cfg);
         await db.InsertAuditAsync(new AuditEntry { Actor = "system", ActorName = "System", Action = "rbac.init", Detail = $"Per-workspace access set up from the existing editors list ({users.Count} people)" });
         log.LogWarning("Per-workspace access initialised: {N} people carried over", users.Count);
     }

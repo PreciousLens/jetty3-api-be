@@ -35,7 +35,7 @@ public static class WorkspaceEndpoints
     {
         var wsId = w.Id;
         var owner = (await db.Members.Find(x => x.WorkspaceId == wsId && x.Role == WsRoles.Owner).FirstOrDefaultAsync())?.Email ?? "";
-        var name = owner.Length == 0 ? "" : (await db.Users.Find(x => x.Email == owner).FirstOrDefaultAsync())?.DisplayName ?? "";
+        var name = owner.Length == 0 ? "" : PersonName.Clean((await db.Users.Find(x => x.Email == owner).FirstOrDefaultAsync())?.DisplayName);
         var mods = (await db.Modules.Find(x => x.WorkspaceId == wsId).ToListAsync()).Select(x => x.Module).ToList();
         return Dto(w, role, owner, string.IsNullOrWhiteSpace(name) ? (owner.Length > 0 ? AccessEndpoints.NameFromEmail(owner) : w.CreatedByName) : name, mods);
     }

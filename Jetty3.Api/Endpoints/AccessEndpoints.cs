@@ -259,10 +259,10 @@ public static partial class AccessEndpoints
                 owner = members.FirstOrDefault(m => m.WorkspaceId == w.Id && m.Role == WsRoles.Owner)?.Email ?? "",
                 mods = mods.Where(m => m.WorkspaceId == w.Id).Select(m => m.Module).OrderBy(m => Array.IndexOf(Modules.All, m)).ToList(),
             }),
-            P = users.OrderBy(u => u.IsAdmin ? 0 : 1).ThenBy(u => string.IsNullOrEmpty(u.DisplayName) ? u.Email : u.DisplayName).Select(u => new
+            P = users.OrderBy(u => u.IsAdmin ? 0 : 1).ThenBy(u => string.IsNullOrEmpty(u.DisplayName) ? u.Email : PersonName.Clean(u.DisplayName)).Select(u => new
             {
-                n = string.IsNullOrWhiteSpace(u.DisplayName) ? NameFromEmail(u.Email) : u.DisplayName,
-                e = u.Email, d = u.Department, @ref = u.RefInd, mfa = u.TotpEnabled,
+                n = string.IsNullOrWhiteSpace(u.DisplayName) ? NameFromEmail(u.Email) : PersonName.Clean(u.DisplayName),
+                e = u.Email, d = u.Department, @ref = PersonName.RefOf(u.RefInd, u.DisplayName), mfa = u.TotpEnabled,
                 st = u.Status == "suspended" ? "Suspended" : "Active",
                 exp = u.AccessEnds?.ToString("yyyy-MM-dd") ?? "",
                 adm = u.IsAdmin, local = u.IsLocal, seen = u.LastSeenAt, added = u.CreatedAt, by = u.CreatedBy,
@@ -301,7 +301,7 @@ public static partial class AccessEndpoints
         var users = (await db.Users.Find(FilterDefinition<AppUser>.Empty).ToListAsync()).ToDictionary(x => x.Email);
         var members = await db.Members.Find(FilterDefinition<WorkspaceMember>.Empty).ToListAsync();
         var modsAll = await db.Modules.Find(FilterDefinition<WorkspaceModule>.Empty).ToListAsync();
-        string NameOf(string e) => users.TryGetValue(e, out var u) && !string.IsNullOrWhiteSpace(u.DisplayName) ? u.DisplayName : NameFromEmail(e);
+        string NameOf(string e) => users.TryGetValue(e, out var u) && !string.IsNullOrWhiteSpace(u.DisplayName) ? PersonName.Clean(u.DisplayName) : NameFromEmail(e);
 
         // ---------- people ----------
         var newOwner = new Dictionary<string, string>();
@@ -311,7 +311,7 @@ public static partial class AccessEndpoints
                 if (pn is not JsonObject po) continue;
                 var email = Str(po, "e").ToLowerInvariant();
                 if (!EmailRx().IsMatch(email) || email.Length > 256) throw new ArgumentException($"“{email}” isn't a valid email address");
-                var n = Str(po, "n"); if (n.Length > 256) n = n[..256];
+                var n = PersonName.Clean(Str(po, "n")); if (n.Length > 256) n = n[..256];
                 var d = Str(po, "d"); var rf = Str(po, "ref"); var pw = po["_pw"] is JsonValue pv && pv.TryGetValue<string>(out var pws) ? pws : "";
                 var st = Str(po, "st").Equals("Suspended", StringComparison.OrdinalIgnoreCase) ? "suspended" : "active";
                 DateTime? exp = DateTime.TryParseExact(Str(po, "exp"), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var ex) ? ex : null;
@@ -328,7 +328,7 @@ public static partial class AccessEndpoints
                 if (!users.TryGetValue(email, out var u))
                 {
                     Need(c.IsAdmin || (want.Count > 0 && want.All(x => c.Managed.Contains(x.Key) && x.Value != WsRoles.Owner)), "Only the administrator can add people to the directory without a role in your workspace");
-                    u = new AppUser { Email = email, DisplayName = n, Department = d, DepartmentByAdmin = d.Length > 0, RefInd = rf, Status = st, AccessEnds = exp, Role = Roles.Viewer, CreatedBy = c.Email };
+                    u = new AppUser { Email = email, DisplayName = n, Department = d, DepartmentByAdmin = d.Length > 0, RefInd = rf.Length > 0 ? rf : PersonName.Tidy(Str(po, "n")).Ref, Status = st, AccessEnds = exp, Role = Roles.Viewer, CreatedBy = c.Email };
                     // contractors (not single sign-on) get a username + temporary password; two-step is set up at first sign-in
                     if (pw.Length > 0 && !await IsStaffAsync(db, email))
                     {
@@ -341,7 +341,10 @@ public static partial class AccessEndpoints
                 }
                 else
                 {
-                    var changed = (n.Length > 0 && n != u.DisplayName) || d != u.Department || rf != u.RefInd || exp?.Date != u.AccessEnds?.Date;
+                    // the page shows tidied names and codes; a stored "Arinze, Oliver (NPO/231) NLNGBNY" coming back as
+                    // "Oliver Arinze" / NPO/231 is not a change (otherwise a workspace manager's save would be refused)
+                    var changed = (n.Length > 0 && n != u.DisplayName && n != PersonName.Clean(u.DisplayName)) || d != u.Department
+                        || (rf != u.RefInd && rf != PersonName.RefOf(u.RefInd, u.DisplayName)) || exp?.Date != u.AccessEnds?.Date;
                     var stChanged = st != u.Status;
                     if (changed || stChanged)
                     {

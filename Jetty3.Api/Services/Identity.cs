@@ -22,7 +22,14 @@ public static class UserClaims
              ?? "";
         return v.Trim().ToLowerInvariant();
     }
-    public static string DisplayName(this ClaimsPrincipal u) =>
+    /// <summary>The signed-in person's name as people say it ("Oliver Arinze", not "Arinze, Oliver (NPO/231) NLNGBNY").</summary>
+    public static string DisplayName(this ClaimsPrincipal u)
+    {
+        var n = PersonName.Clean(u.RawDisplayName());
+        return n.Length > 0 ? n : u.Email();
+    }
+    /// <summary>The name exactly as the sign-in sent it.</summary>
+    public static string RawDisplayName(this ClaimsPrincipal u) =>
         u.FindFirstValue("name") ?? u.FindFirstValue(ClaimTypes.Name) ?? u.Email();
     /// <summary>"local" / "dev" for tokens we issued, otherwise "entra".</summary>
     public static string AuthType(this ClaimsPrincipal u) => u.FindFirstValue("amr_j3") ?? "entra";

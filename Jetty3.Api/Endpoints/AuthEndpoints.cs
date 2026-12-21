@@ -172,7 +172,7 @@ public static class AuthEndpoints
                 department = self?.Department ?? "",
                 refInd = self?.RefInd ?? "",
                 suspended = self?.Status == "suspended" || (self?.AccessEnds is { } end && end.Date < DateTime.UtcNow.Date),
-                adminName = admin == null ? "" : string.IsNullOrWhiteSpace(admin.DisplayName) ? AccessEndpoints.NameFromEmail(admin.Email) : admin.DisplayName,
+                adminName = admin == null ? "" : string.IsNullOrWhiteSpace(admin.DisplayName) ? AccessEndpoints.NameFromEmail(admin.Email) : PersonName.Clean(admin.DisplayName),
             });
         }).RequireAuthorization();
     }

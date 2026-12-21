@@ -29,6 +29,16 @@ public static partial class PersonName
         return (s, "");
     }
 
+    /// <summary>The name to show ("" stays "").</summary>
+    public static string Clean(string? raw) => Tidy(raw).Name;
+
+    /// <summary>The position code: the one on the profile, else the one in the directory name.</summary>
+    public static string RefOf(string? refInd, string? displayName)
+    {
+        var r = (refInd ?? "").Trim();
+        return r.Length > 0 ? r : Tidy(displayName).Ref;
+    }
+
     /// <summary>only something that looks like a position code (NPO/231), not any bracketed note</summary>
     private static string Code(string s)
     {

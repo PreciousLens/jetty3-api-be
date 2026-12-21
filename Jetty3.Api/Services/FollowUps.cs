@@ -91,6 +91,7 @@ public static partial class FollowUps
             foreach (var kv in pe) if (string.Equals(Str(kv.Value).Trim(), email, StringComparison.OrdinalIgnoreCase)) res.Add(kv.Key);
         var n = (displayName ?? "").Trim();
         if (n.Length > 0) { res.Add(n); if (n.Contains(',')) res.Add(string.Join(' ', n.Split(',').Select(x => x.Trim()).Reverse())); }
+        var tidy = PersonName.Clean(n); if (tidy.Length > 0) res.Add(tidy);
         return res;
     }
     public static string First(string n) { var p = (n ?? "").Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries); return p.Length > 0 ? p[0] : n ?? ""; }

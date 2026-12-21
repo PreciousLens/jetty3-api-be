@@ -22,7 +22,7 @@ public static class UserEndpoints
             return Results.Ok(new
             {
                 owner = all.FirstOrDefault(x => x.Role == Roles.Owner)?.Email ?? "",
-                users = all.Where(x => x.Role != Roles.Owner).Select(x => new { email = x.Email, name = x.DisplayName, role = x.Role, local = x.IsLocal }),
+                users = all.Where(x => x.Role != Roles.Owner).Select(x => new { email = x.Email, name = PersonName.Clean(x.DisplayName), role = x.Role, local = x.IsLocal }),
             });
         });
 
@@ -34,7 +34,7 @@ public static class UserEndpoints
             if (await db.Users.Find(x => x.Email == email).AnyAsync()) return Results.Conflict(new { message = "Already on the list" });
             var u = new AppUser
             {
-                Email = email, DisplayName = req.Name?.Trim() ?? "",
+                Email = email, DisplayName = PersonName.Clean(req.Name),
                 Role = req.Role == Roles.Viewer ? Roles.Viewer : Roles.Editor,
                 CreatedBy = http.User.Email(),
             };

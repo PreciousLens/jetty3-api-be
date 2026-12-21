@@ -175,7 +175,7 @@ public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessServ
         var email = user.Email(); if (email.Length == 0) return;
         await UpsertDirectoryAsync(
             email,
-            user.DisplayName(),
+            user.RawDisplayName(),
             user.FindFirstValue("department"),
             user.FindFirstValue("ref_ind"),
             "sign-in");
@@ -185,7 +185,8 @@ public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessServ
     {
         email = email.Trim().ToLowerInvariant();
         if (email.Length == 0 || !email.Contains('@')) return;
-        var name = (displayName ?? "").Trim();
+        // "Arinze, Oliver (NPO/231) NLNGBNY" is kept as "Oliver Arinze" with NPO/231 as the position code
+        var (name, dirRef) = PersonName.Tidy(displayName);
         var dept = (department ?? "").Trim();
         var refI = (refInd ?? "").Trim();
         var admins = RbacSetup.AdminEmails(cfg);
@@ -199,7 +200,7 @@ public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessServ
                 Email = email,
                 DisplayName = name.Length > 0 && !string.Equals(name, email, StringComparison.OrdinalIgnoreCase) ? name : "",
                 Department = dept,
-                RefInd = refI,
+                RefInd = refI.Length > 0 ? refI : dirRef,
                 IsAdmin = makeAdmin,
                 Role = makeAdmin ? Roles.Owner : Roles.Viewer,
                 CreatedBy = createdBy,
@@ -215,6 +216,8 @@ public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessServ
             { u.DisplayName = name; changed = true; }
             // Fill / refresh profile from SSO when CAS sends values (admin-corrected department is locked).
             if (refI.Length > 0 && u.RefInd != refI) { u.RefInd = refI; changed = true; }
+            // the code in the directory name only fills an empty one; it never replaces a code someone set
+            else if (refI.Length == 0 && dirRef.Length > 0 && u.RefInd.Length == 0) { u.RefInd = dirRef; changed = true; }
             if (dept.Length > 0 && !u.DepartmentByAdmin && u.Department != dept) { u.Department = dept; changed = true; }
             if (makeAdmin && !u.IsAdmin) { u.IsAdmin = true; changed = true; }
             if (makeAdmin && u.Role != Roles.Owner) { u.Role = Roles.Owner; changed = true; }

@@ -168,7 +168,7 @@ public sealed class ChangeNotifyWorker(IServiceProvider sp, NotifyQueue queue, I
         using var scope = sp.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MongoStore>();
         var prefs = (await db.Prefs.Find(FilterDefinition<UserPref>.Empty).ToListAsync(ct)).ToDictionary(x => x.Email, x => x.Json);
-        var actorName = (await db.Users.Find(x => x.Email == c.Actor).FirstOrDefaultAsync(ct))?.DisplayName;
+        var actorName = PersonName.Clean((await db.Users.Find(x => x.Email == c.Actor).FirstOrDefaultAsync(ct))?.DisplayName);
         var who = string.IsNullOrWhiteSpace(actorName) ? (c.Actor.Contains('@') ? AccessNames.FromEmail(c.Actor) : c.Actor) : actorName;
         var appUrl = FollowUps.AppUrl(cfg); var ws = FollowUps.WsName(after);
         string Href(string id, string name) => $"{appUrl}/?fu={Uri.EscapeDataString(FollowUps.Token(dp, c.Ws, id, name))}&v=act";

@@ -42,7 +42,7 @@ public static class CadenceEndpoints
             if (doc == null || it0 == null) return Results.NotFound(new { message = "That action is no longer on the board" });
 
             // who is answering: an owner of the action (by name on the board or through its email list), the holder of their email link, or an editor
-            var me = http.User.Email(); var mine = FollowUps.NamesOf(doc.Data, me, http.User.DisplayName());
+            var me = http.User.Email(); var mine = FollowUps.NamesOf(doc.Data, me, http.User.RawDisplayName());
             var owners = FollowUps.Owners(it0);
             var ok = WsRoles.CanWrite(role) || (owners.Contains(by) && mine.Contains(by));
             if (!ok && !string.IsNullOrEmpty(req.Token))

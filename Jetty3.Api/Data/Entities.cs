@@ -244,4 +244,6 @@ public class DryEvent
     [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
     [BsonElement("by")] public string By { get; set; } = "";
     [BsonElement("byName")] public string ByName { get; set; } = "";
+    /// <summary>when the writer last edited this comment (null = never)</summary>
+    [BsonElement("editedAt")] public DateTime? EditedAt { get; set; }
 }

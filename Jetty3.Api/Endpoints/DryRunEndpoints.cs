@@ -78,9 +78,11 @@ public static class DryRunEndpoints
         id = k.Id, @ref = k.Ref, sec = k.Section, title = k.Title, crit = k.Criteria, own = k.Owner, del = k.Delegate,
         st = k.Status, at = k.StatusAt, by = k.StatusBy,
     };
-    private static object Dto(DryEvent e) => new
+    /// <summary>me = the caller's email: mine says the caller wrote this comment (only the writer may edit it); ed = when it was last edited</summary>
+    private static object Dto(DryEvent e, string me) => new
     {
         id = e.Id, chk = e.CheckId, k = e.Kind, f = e.Field, from = e.From, to = e.To, txt = e.Text, at = e.At, who = e.ByName,
+        mine = e.Kind == "cm" && IsWriter(e, me), ed = e.EditedAt,
         files = (e.Files ?? new()).Select(x => new { id = x.Id, name = x.Name, type = x.Type, size = x.Size }),
     };
 
@@ -123,6 +125,7 @@ public static class DryRunEndpoints
         return p + n.ToString("00");
     }
 
+    private static bool IsWriter(DryEvent e, string email) => email.Length > 0 && string.Equals(e.By, email, StringComparison.OrdinalIgnoreCase);
     private static IResult No(string msg) => Results.Json(new { message = msg }, statusCode: 403);
 
     public static void MapDryRunEndpoints(this IEndpointRouteBuilder app)
@@ -146,7 +149,7 @@ public static class DryRunEndpoints
             {
                 me = new { name = c.Name, key = c.Key, @ref = c.Ref, all = c.All, manage = c.Manage, own = await access.AllowedAsync(c.Role, ws, "dry.1") },
                 checks = checks.Select(Dto),
-                events = events.Select(Dto),
+                events = events.Select(e => Dto(e, c.Email)),
                 people = people
                     .Select(p => { var (n, r) = PersonName.Tidy(p.DisplayName); var code = (p.RefInd ?? "").Trim().ToUpperInvariant();
                         return new { @ref = code.Length > 0 ? code : r, n = n.Length > 0 ? n : AccessEndpoints.NameFromEmail(p.Email), d = p.Department }; })
@@ -177,7 +180,7 @@ public static class DryRunEndpoints
             }
             if (note.Length > 0 || files.Count > 0) evs.Add(await LogAsync(db, ws, id, c, "cm", text: note, files: files));
             await access.AuditAsync(http.User, ws, "dryrun.status", $"{k.Ref}: {st}");
-            return Results.Ok(new { check = Dto(k), events = evs.Select(Dto) });
+            return Results.Ok(new { check = Dto(k), events = evs.Select(e => Dto(e, c.Email)) });
         });
 
         g.MapPost("/{id}/comments", async (string ws, string id, CommentRequest req, MongoStore db, AccessService access, HttpContext http) =>
@@ -189,7 +192,26 @@ public static class DryRunEndpoints
             var files = await FilesAsync(db, c, req.Files);
             if (files == null) return Results.BadRequest(new { message = $"Attach up to {MaxFiles} files you uploaded" });
             if (text.Length == 0 && files.Count == 0) return Results.BadRequest(new { message = "Write a comment first" });
-            return Results.Ok(new { events = new[] { Dto(await LogAsync(db, ws, id, c, "cm", text: text, files: files)) } });
+            return Results.Ok(new { events = new[] { Dto(await LogAsync(db, ws, id, c, "cm", text: text, files: files), c.Email) } });
+        });
+
+        // edit a comment: only the person who wrote it, and only its text (its files and time stay; it is marked edited)
+        g.MapPut("/{id}/comments/{eid:long}", async (string ws, string id, long eid, CommentRequest req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+            if (!await db.DryChecks.Find(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted).AnyAsync()) return Results.NotFound(new { message = "That check is no longer on the list" });
+            var e = await db.DryEvents.Find(x => x.Id == eid && x.WorkspaceId == ws && x.CheckId == id && x.Kind == "cm").FirstOrDefaultAsync();
+            if (e == null) return Results.NotFound(new { message = "That comment is no longer there" });
+            if (!IsWriter(e, c.Email)) return No("Only the person who wrote a comment can edit it");
+            var text = Clean(req.Text, MaxComment);
+            if (text.Length == 0 && (e.Files?.Count ?? 0) == 0) return Results.BadRequest(new { message = "A comment can't be empty" });
+            if (text == e.Text) return Results.Ok(new { events = new[] { Dto(e, c.Email) } });
+            e = await db.DryEvents.FindOneAndUpdateAsync(x => x.Id == eid && x.WorkspaceId == ws,
+                Builders<DryEvent>.Update.Set(x => x.Text, text).Set(x => x.EditedAt, DateTime.UtcNow),
+                new FindOneAndUpdateOptions<DryEvent> { ReturnDocument = ReturnDocument.After });
+            if (e == null) return Results.NotFound(new { message = "That comment is no longer there" });
+            await access.AuditAsync(http.User, ws, "dryrun.comment.edit", $"comment {eid}");
+            return Results.Ok(new { events = new[] { Dto(e, c.Email) } });
         });
 
         // a file for a comment: anyone who can see the checklist may attach (the app-wide upload needs edit rights).
@@ -228,7 +250,7 @@ public static class DryRunEndpoints
             await db.DryChecks.InsertOneAsync(k);
             var e = await LogAsync(db, ws, k.Id, c, "ed", "add");
             await access.AuditAsync(http.User, ws, "dryrun.add", $"{k.Ref}: {k.Title}");
-            return Results.Ok(new { check = Dto(k), events = new[] { Dto(e) } });
+            return Results.Ok(new { check = Dto(k), events = new[] { Dto(e, c.Email) } });
         });
 
         // edit title, acceptance criteria, owner or section (a new section gives the check a new ref)
@@ -265,7 +287,7 @@ public static class DryRunEndpoints
                 k = await db.DryChecks.FindOneAndUpdateAsync(x => x.Id == id, B.Combine(u), new FindOneAndUpdateOptions<DryCheck> { ReturnDocument = ReturnDocument.After });
                 await access.AuditAsync(http.User, ws, "dryrun.edit", $"{k.Ref}: {string.Join(", ", evs.Select(x => x.Field))}");
             }
-            return Results.Ok(new { check = Dto(k), events = evs.Select(Dto) });
+            return Results.Ok(new { check = Dto(k), events = evs.Select(e => Dto(e, c.Email)) });
         });
 
         // delete keeps the record (deleted = true) so Undo can bring it back
@@ -287,7 +309,7 @@ public static class DryRunEndpoints
             if (k == null) return Results.NotFound(new { message = "That check can't be restored" });
             var e = await LogAsync(db, ws, id, c, "ed", "restore");
             await access.AuditAsync(http.User, ws, "dryrun.restore", $"{k.Ref}: {k.Title}");
-            return Results.Ok(new { check = Dto(k), events = new[] { Dto(e) } });
+            return Results.Ok(new { check = Dto(k), events = new[] { Dto(e, c.Email) } });
         });
     }
 }

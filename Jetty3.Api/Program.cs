@@ -177,6 +177,7 @@ app.MapFileEndpoints();
 app.MapWorkspaceEndpoints();
 app.MapAccessEndpoints();
 app.MapCadenceEndpoints();
+app.MapDryRunEndpoints();
 app.MapFallback("/api/{**rest}", () => Results.NotFound());
 if (serveSpa)
     app.MapFallbackToFile("index.html");

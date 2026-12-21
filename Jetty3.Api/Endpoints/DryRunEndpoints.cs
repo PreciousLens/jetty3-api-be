@@ -1,0 +1,233 @@
+using System.Security.Claims;
+using Jetty3.Api.Data;
+using Jetty3.Api.Services;
+using MongoDB.Driver;
+
+namespace Jetty3.Api.Endpoints;
+
+/// <summary>Dry Run tab: a checklist kept in its own collections (dryRunChecks, dryRunEvents), not in the workspace document,
+/// so several owners can update their checks at the same time without overwriting each other.
+/// Who can do what (Settings › Roles, "Dry Run"):
+///   dry.0 see the checklist and comment · dry.1 update the checks they own (their position code = the check's owner or delegate)
+///   dry.2 update any check's status · dry.3 add, edit and delete checks.
+/// The tab only works where the "dry" module is switched on. Jetty 3 starts from the issued checklist (DryRunSeed).</summary>
+public static class DryRunEndpoints
+{
+    public static readonly string[] Statuses = { "Not Tested", "Pass", "Conditional", "Fail", "N/A" };
+    public static readonly Dictionary<string, string> Sections = new() { ["pre"] = "A", ["dry"] = "B" };
+
+    public record StatusRequest(string? Status, string? Note);
+    public record CommentRequest(string? Text);
+    public record CheckRequest(string? Section, string? Title, string? Criteria, string? Owner);
+
+    private const int MaxTitle = 500, MaxCriteria = 4000, MaxComment = 4000, MaxCode = 40;
+    private static int _indexes;
+
+    private sealed record Ctx(string Role, string Ref, bool All, bool Manage, string Email, string Name);
+
+    private static string Clean(string? s, int max) { s = (s ?? "").Trim(); return s.Length > max ? s[..max] : s; }
+    private static string Code(string? s) => Clean(s, MaxCode).ToUpperInvariant();
+
+    private static async Task EnsureIndexesAsync(MongoStore db)
+    {
+        if (Interlocked.Exchange(ref _indexes, 1) == 1) return;
+        try
+        {
+            await db.DryChecks.Indexes.CreateOneAsync(new CreateIndexModel<DryCheck>(Builders<DryCheck>.IndexKeys.Ascending(x => x.WorkspaceId)));
+            await db.DryEvents.Indexes.CreateOneAsync(new CreateIndexModel<DryEvent>(Builders<DryEvent>.IndexKeys.Ascending(x => x.WorkspaceId).Ascending(x => x.CheckId)));
+        }
+        catch { _indexes = 0; /* not essential: try again next time */ }
+    }
+
+    /// <summary>null = no access (or the module is off). Admins may open it while it is off, to look before switching it on.</summary>
+    private static async Task<Ctx?> CtxAsync(MongoStore db, AccessService access, ClaimsPrincipal user, string ws)
+    {
+        var role = await access.RoleInAsync(user, ws);
+        if (role == null || !await access.AllowedAsync(role, ws, "dry.0")) return null;
+        if (role != WsRoles.Admin && !await db.Modules.Find(x => x.Id == WorkspaceModule.Key(ws, "dry")).AnyAsync()) return null;
+        var email = user.Email();
+        var me = await db.Users.Find(x => x.Email == email).Project(x => new { x.RefInd, x.DisplayName }).FirstOrDefaultAsync();
+        var name = string.IsNullOrWhiteSpace(me?.DisplayName) ? user.DisplayName() : me.DisplayName;
+        return new Ctx(role, (me?.RefInd ?? "").Trim().ToUpperInvariant(),
+            await access.AllowedAsync(role, ws, "dry.2"), await access.AllowedAsync(role, ws, "dry.3"), email, name);
+    }
+
+    private static bool Owns(Ctx c, DryCheck k) => c.Ref.Length > 0 && (c.Ref == k.Owner.ToUpperInvariant() || c.Ref == k.Delegate.ToUpperInvariant());
+
+    private static async Task<bool> CanUpdateAsync(AccessService access, string ws, Ctx c, DryCheck k) =>
+        c.All || (Owns(c, k) && await access.AllowedAsync(c.Role, ws, "dry.1"));
+
+    private static object Dto(DryCheck k) => new
+    {
+        id = k.Id, @ref = k.Ref, sec = k.Section, title = k.Title, crit = k.Criteria, own = k.Owner, del = k.Delegate,
+        st = k.Status, at = k.StatusAt, by = k.StatusBy,
+    };
+    private static object Dto(DryEvent e) => new { id = e.Id, chk = e.CheckId, k = e.Kind, f = e.Field, from = e.From, to = e.To, txt = e.Text, at = e.At, who = e.ByName };
+
+    private static async Task<DryEvent> LogAsync(MongoStore db, string ws, string checkId, Ctx c, string kind, string field = "", string from = "", string to = "", string text = "")
+    {
+        var e = new DryEvent { Id = await db.NextIdAsync("dryRunEvents"), WorkspaceId = ws, CheckId = checkId, Kind = kind, Field = field, From = from, To = to, Text = text, By = c.Email, ByName = c.Name };
+        await db.DryEvents.InsertOneAsync(e);
+        return e;
+    }
+
+    private static async Task SeedAsync(MongoStore db, string ws)
+    {
+        if (ws != Ws.Jetty3 || await db.DryChecks.Find(x => x.WorkspaceId == ws).AnyAsync()) return;
+        var rows = DryRunSeed.Jetty3.Select(r => new DryCheck
+        {
+            Id = $"{ws}:seed:{r.Ref}", WorkspaceId = ws, Ref = r.Ref, Section = r.Section, Title = r.Title, Criteria = r.Criteria,
+            Owner = r.Owner, Delegate = r.Delegate, CreatedBy = "system",
+        }).ToList();
+        // fixed ids: if two people open the tab at the same moment, the second insert is ignored
+        try { await db.DryChecks.InsertManyAsync(rows, new InsertManyOptions { IsOrdered = false }); }
+        catch (MongoBulkWriteException e) when (e.WriteErrors.All(x => x.Category == ServerErrorCategory.DuplicateKey)) { }
+    }
+
+    private static async Task<string> NextRefAsync(MongoStore db, string ws, string section)
+    {
+        var p = Sections[section];
+        var refs = await db.DryChecks.Find(x => x.WorkspaceId == ws).Project(x => x.Ref).ToListAsync();
+        var n = refs.Where(r => r.StartsWith(p)).Select(r => int.TryParse(r[1..], out var i) ? i : 0).DefaultIfEmpty(0).Max() + 1;
+        return p + n.ToString("00");
+    }
+
+    private static IResult No(string msg) => Results.Json(new { message = msg }, statusCode: 403);
+
+    public static void MapDryRunEndpoints(this IEndpointRouteBuilder app)
+    {
+        var g = app.MapGroup("/api/workspaces/{ws}/dryrun").RequireAuthorization();
+
+        // the checklist, its activity, the people who own checks, and what the caller may do
+        g.MapGet("", async (string ws, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws);
+            if (c == null) return No("The Dry Run checklist isn't available to you in this workspace");
+            await EnsureIndexesAsync(db);
+            await SeedAsync(db, ws);
+            var checks = await db.DryChecks.Find(x => x.WorkspaceId == ws && !x.Deleted).ToListAsync();
+            var events = await db.DryEvents.Find(x => x.WorkspaceId == ws).SortBy(x => x.Id).Limit(20000).ToListAsync();
+            var people = await db.Users.Find(x => x.RefInd != "" && x.Status != "suspended")
+                .Project(x => new { x.RefInd, x.DisplayName, x.Email, x.Department }).ToListAsync();
+            http.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Ok(new
+            {
+                me = new { name = c.Name, @ref = c.Ref, all = c.All, manage = c.Manage, own = await access.AllowedAsync(c.Role, ws, "dry.1") },
+                checks = checks.Select(Dto),
+                events = events.Select(Dto),
+                people = people.Where(p => !string.IsNullOrWhiteSpace(p.RefInd))
+                    .Select(p => new { @ref = p.RefInd.Trim().ToUpperInvariant(), n = string.IsNullOrWhiteSpace(p.DisplayName) ? AccessEndpoints.NameFromEmail(p.Email) : p.DisplayName, d = p.Department })
+                    .GroupBy(p => p.@ref).Select(x => x.First()),
+            });
+        });
+
+        g.MapPost("/{id}/status", async (string ws, string id, StatusRequest req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+            var k = await db.DryChecks.Find(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted).FirstOrDefaultAsync();
+            if (k == null) return Results.NotFound(new { message = "That check is no longer on the list" });
+            if (!await CanUpdateAsync(access, ws, c, k)) return No($"Only {k.Owner} can change the status of {k.Ref}");
+            var st = Statuses.FirstOrDefault(s => s == req.Status);
+            if (st == null) return Results.BadRequest(new { message = "Unknown status" });
+            var note = Clean(req.Note, MaxComment);
+            if ((st is "Fail" or "Conditional") && note.Length == 0) return Results.BadRequest(new { message = $"Add a comment to mark it {st}" });
+            if (st == k.Status && note.Length == 0) return Results.Ok(new { check = Dto(k), events = Array.Empty<object>() });
+            var now = DateTime.UtcNow; var evs = new List<DryEvent>();
+            if (st != k.Status)
+            {
+                k = await db.DryChecks.FindOneAndUpdateAsync(x => x.Id == id,
+                    Builders<DryCheck>.Update.Set(x => x.Status, st).Set(x => x.StatusAt, now).Set(x => x.StatusBy, c.Name),
+                    new FindOneAndUpdateOptions<DryCheck> { ReturnDocument = ReturnDocument.After });
+                evs.Add(await LogAsync(db, ws, id, c, "st", "status", "", st));
+            }
+            if (note.Length > 0) evs.Add(await LogAsync(db, ws, id, c, "cm", text: note));
+            await access.AuditAsync(http.User, ws, "dryrun.status", $"{k.Ref}: {st}");
+            return Results.Ok(new { check = Dto(k), events = evs.Select(Dto) });
+        });
+
+        g.MapPost("/{id}/comments", async (string ws, string id, CommentRequest req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+            var k = await db.DryChecks.Find(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted).FirstOrDefaultAsync();
+            if (k == null) return Results.NotFound(new { message = "That check is no longer on the list" });
+            var text = Clean(req.Text, MaxComment);
+            if (text.Length == 0) return Results.BadRequest(new { message = "Write a comment first" });
+            return Results.Ok(new { events = new[] { Dto(await LogAsync(db, ws, id, c, "cm", text: text)) } });
+        });
+
+        g.MapPost("", async (string ws, CheckRequest req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Manage) return No("You can't add checks here");
+            var sec = req.Section ?? ""; if (!Sections.ContainsKey(sec)) return Results.BadRequest(new { message = "Unknown section" });
+            var title = Clean(req.Title, MaxTitle); if (title.Length == 0) return Results.BadRequest(new { message = "Give the check a title" });
+            var k = new DryCheck
+            {
+                Id = Guid.NewGuid().ToString("N"), WorkspaceId = ws, Section = sec, Ref = await NextRefAsync(db, ws, sec),
+                Title = title, Criteria = Clean(req.Criteria, MaxCriteria), Owner = Code(req.Owner), CreatedBy = c.Email,
+            };
+            await db.DryChecks.InsertOneAsync(k);
+            var e = await LogAsync(db, ws, k.Id, c, "ed", "add");
+            await access.AuditAsync(http.User, ws, "dryrun.add", $"{k.Ref}: {k.Title}");
+            return Results.Ok(new { check = Dto(k), events = new[] { Dto(e) } });
+        });
+
+        // edit title, acceptance criteria, owner or section (a new section gives the check a new ref)
+        g.MapPut("/{id}", async (string ws, string id, CheckRequest req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Manage) return No("You can't edit checks here");
+            var k = await db.DryChecks.Find(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted).FirstOrDefaultAsync();
+            if (k == null) return Results.NotFound(new { message = "That check is no longer on the list" });
+            var evs = new List<DryEvent>(); var u = new List<UpdateDefinition<DryCheck>>(); var B = Builders<DryCheck>.Update;
+            if (req.Title != null)
+            {
+                var t = Clean(req.Title, MaxTitle); if (t.Length == 0) return Results.BadRequest(new { message = "The title can't be empty" });
+                if (t != k.Title) { u.Add(B.Set(x => x.Title, t)); evs.Add(await LogAsync(db, ws, id, c, "ed", "title")); }
+            }
+            if (req.Criteria != null)
+            {
+                var t = Clean(req.Criteria, MaxCriteria);
+                if (t != k.Criteria) { u.Add(B.Set(x => x.Criteria, t)); evs.Add(await LogAsync(db, ws, id, c, "ed", "criteria")); }
+            }
+            if (req.Owner != null)
+            {
+                var o = Code(req.Owner);
+                if (o != k.Owner) { u.Add(B.Set(x => x.Owner, o)); evs.Add(await LogAsync(db, ws, id, c, "ed", "owner", k.Owner, o)); }
+            }
+            if (req.Section != null && req.Section != k.Section)
+            {
+                if (!Sections.ContainsKey(req.Section)) return Results.BadRequest(new { message = "Unknown section" });
+                var nr = await NextRefAsync(db, ws, req.Section);
+                u.Add(B.Set(x => x.Section, req.Section).Set(x => x.Ref, nr));
+                evs.Add(await LogAsync(db, ws, id, c, "ed", "section", k.Ref, nr));
+            }
+            if (u.Count > 0)
+            {
+                k = await db.DryChecks.FindOneAndUpdateAsync(x => x.Id == id, B.Combine(u), new FindOneAndUpdateOptions<DryCheck> { ReturnDocument = ReturnDocument.After });
+                await access.AuditAsync(http.User, ws, "dryrun.edit", $"{k.Ref}: {string.Join(", ", evs.Select(x => x.Field))}");
+            }
+            return Results.Ok(new { check = Dto(k), events = evs.Select(Dto) });
+        });
+
+        // delete keeps the record (deleted = true) so Undo can bring it back
+        g.MapDelete("/{id}", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Manage) return No("You can't delete checks here");
+            var k = await db.DryChecks.FindOneAndUpdateAsync(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted, Builders<DryCheck>.Update.Set(x => x.Deleted, true));
+            if (k == null) return Results.NoContent();
+            await LogAsync(db, ws, id, c, "ed", "del");
+            await access.AuditAsync(http.User, ws, "dryrun.delete", $"{k.Ref}: {k.Title}");
+            return Results.NoContent();
+        });
+
+        g.MapPost("/{id}/restore", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Manage) return No("You can't restore checks here");
+            var k = await db.DryChecks.FindOneAndUpdateAsync(x => x.Id == id && x.WorkspaceId == ws && x.Deleted, Builders<DryCheck>.Update.Set(x => x.Deleted, false),
+                new FindOneAndUpdateOptions<DryCheck> { ReturnDocument = ReturnDocument.After });
+            if (k == null) return Results.NotFound(new { message = "That check can't be restored" });
+            var e = await LogAsync(db, ws, id, c, "ed", "restore");
+            await access.AuditAsync(http.User, ws, "dryrun.restore", $"{k.Ref}: {k.Title}");
+            return Results.Ok(new { check = Dto(k), events = new[] { Dto(e) } });
+        });
+    }
+}

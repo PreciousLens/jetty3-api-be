@@ -32,7 +32,7 @@ public static partial class AccessEndpoints
     private static readonly Dictionary<string, string> ModLabel = new()
     {
         ["cadence"] = "Cadence", ["org"] = "Organization", ["strategy"] = "Strategy", ["wefs"] = "WEFS", ["schedule"] = "Schedule",
-        ["risk"] = "Risk", ["docs"] = "Documents", ["cool"] = "Cooldown", ["cert"] = "ORA certificates",
+        ["risk"] = "Risk", ["docs"] = "Documents", ["dry"] = "Dry Run", ["cool"] = "Cooldown", ["cert"] = "ORA certificates",
     };
     private const string Reviewed = "_reviewed";
 

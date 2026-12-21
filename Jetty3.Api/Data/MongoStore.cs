@@ -26,6 +26,8 @@ public sealed class MongoStore
     public IMongoCollection<WorkspaceStateHistory> WsHistory => _db.GetCollection<WorkspaceStateHistory>("workspaceStateHistory");
     public IMongoCollection<AccessRequest> AccessRequests => _db.GetCollection<AccessRequest>("accessRequests");
     public IMongoCollection<NotificationLog> NotifyLog => _db.GetCollection<NotificationLog>("notificationLog");
+    public IMongoCollection<DryCheck> DryChecks => _db.GetCollection<DryCheck>("dryRunChecks");
+    public IMongoCollection<DryEvent> DryEvents => _db.GetCollection<DryEvent>("dryRunEvents");
     private IMongoCollection<SeqCounter> Counters => _db.GetCollection<SeqCounter>("counters");
 
     public async Task PingAsync(CancellationToken ct = default) =>

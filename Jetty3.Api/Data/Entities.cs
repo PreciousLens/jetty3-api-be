@@ -198,3 +198,40 @@ internal class SeqCounter
     [BsonId] public string Id { get; set; } = "";
     [BsonElement("seq")] public long Seq { get; set; }
 }
+
+/// <summary>Dry Run tab: one checklist item. Owner is a position code (e.g. NPO/23) matched against the person's RefInd;
+/// Delegate is a second code that may also update it (the contractor's checks are updated by NPO/23).</summary>
+public class DryCheck
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("workspaceId")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("ref")] public string Ref { get; set; } = "";
+    [BsonElement("section")] public string Section { get; set; } = "pre";
+    [BsonElement("title")] public string Title { get; set; } = "";
+    [BsonElement("criteria")] public string Criteria { get; set; } = "";
+    [BsonElement("owner")] public string Owner { get; set; } = "";
+    [BsonElement("delegate")] public string Delegate { get; set; } = "";
+    [BsonElement("status")] public string Status { get; set; } = "Not Tested";
+    [BsonElement("statusAt")] public DateTime? StatusAt { get; set; }
+    [BsonElement("statusBy")] public string StatusBy { get; set; } = "";
+    [BsonElement("deleted")] public bool Deleted { get; set; }
+    [BsonElement("createdAt")] public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    [BsonElement("createdBy")] public string CreatedBy { get; set; } = "";
+}
+
+/// <summary>Dry Run tab: a comment, status change or edit on a check (its activity feed).</summary>
+public class DryEvent
+{
+    [BsonId] public long Id { get; set; }
+    [BsonElement("workspaceId")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("checkId")] public string CheckId { get; set; } = "";
+    /// <summary>cm = comment, st = status change, ed = edit (Field says what: title, criteria, owner, section, add, del, restore)</summary>
+    [BsonElement("kind")] public string Kind { get; set; } = "cm";
+    [BsonElement("field")] public string Field { get; set; } = "";
+    [BsonElement("from")] public string From { get; set; } = "";
+    [BsonElement("to")] public string To { get; set; } = "";
+    [BsonElement("text")] public string Text { get; set; } = "";
+    [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
+    [BsonElement("by")] public string By { get; set; } = "";
+    [BsonElement("byName")] public string ByName { get; set; } = "";
+}

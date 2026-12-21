@@ -24,6 +24,10 @@ public static class PermissionCatalog
         new("risk.4", "Risk", "Edit anyone's risks", B(1,1,0,0,0)),
         new("schedule.0", "Schedule", "See", B(1,1,1,1,1)),
         new("schedule.1", "Schedule", "Edit activities and links", B(1,1,0,0,0)),
+        new("dry.0", "Dry Run", "See the checklist", B(1,1,1,1,1)),
+        new("dry.1", "Dry Run", "Update checks assigned to them", B(1,1,1,1,1)),
+        new("dry.2", "Dry Run", "Update any check's status", B(1,1,0,0,0)),
+        new("dry.3", "Dry Run", "Add, edit and delete checks", B(1,1,0,0,0)),
         new("cool.0", "Cooldown", "See temperatures and trends", B(1,1,1,1,1)),
         new("cool.1", "Cooldown", "Enter readings", B(1,1,1,0,0)),
         new("cool.2", "Cooldown", "Edit limits and history", B(1,1,0,0,0)),
@@ -53,7 +57,7 @@ public static class PermissionCatalog
 
 public static class Modules
 {
-    public static readonly string[] All = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs", "cool", "cert" };
+    public static readonly string[] All = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs", "dry", "cool", "cert" };
     public static readonly string[] Jetty3Default = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs", "cool" };
     public static readonly string[] NewDefault = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs" };
 }

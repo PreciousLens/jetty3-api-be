@@ -219,6 +219,14 @@ public class DryCheck
     [BsonElement("createdBy")] public string CreatedBy { get; set; } = "";
 }
 
+public class DryFile
+{
+    [BsonElement("id")] public string Id { get; set; } = "";
+    [BsonElement("name")] public string Name { get; set; } = "";
+    [BsonElement("type")] public string Type { get; set; } = "";
+    [BsonElement("size")] public long Size { get; set; }
+}
+
 /// <summary>Dry Run tab: a comment, status change or edit on a check (its activity feed).</summary>
 public class DryEvent
 {
@@ -231,6 +239,8 @@ public class DryEvent
     [BsonElement("from")] public string From { get; set; } = "";
     [BsonElement("to")] public string To { get; set; } = "";
     [BsonElement("text")] public string Text { get; set; } = "";
+    /// <summary>attachments of a comment (the files themselves are in storedFiles)</summary>
+    [BsonElement("files")] public List<DryFile> Files { get; set; } = new();
     [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
     [BsonElement("by")] public string By { get; set; } = "";
     [BsonElement("byName")] public string ByName { get; set; } = "";

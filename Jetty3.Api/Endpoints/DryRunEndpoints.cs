@@ -16,11 +16,13 @@ public static class DryRunEndpoints
     public static readonly string[] Statuses = { "Not Tested", "Pass", "Conditional", "Fail", "N/A" };
     public static readonly Dictionary<string, string> Sections = new() { ["pre"] = "A", ["dry"] = "B" };
 
-    public record StatusRequest(string? Status, string? Note);
-    public record CommentRequest(string? Text);
+    public record StatusRequest(string? Status, string? Note, string[]? Files);
+    public record CommentRequest(string? Text, string[]? Files);
     public record CheckRequest(string? Section, string? Title, string? Criteria, string? Owner);
 
-    private const int MaxTitle = 500, MaxCriteria = 4000, MaxComment = 4000, MaxCode = 40;
+    private const int MaxTitle = 500, MaxCriteria = 4000, MaxComment = 4000, MaxCode = 40, MaxFiles = 6;
+    /// <summary>a stored file is one MongoDB document, which can't be over 16 MB</summary>
+    private const long MaxFileBytes = 15L * 1024 * 1024;
     private static int _indexes;
 
     private sealed record Ctx(string Role, string Ref, bool All, bool Manage, string Email, string Name);
@@ -62,11 +64,26 @@ public static class DryRunEndpoints
         id = k.Id, @ref = k.Ref, sec = k.Section, title = k.Title, crit = k.Criteria, own = k.Owner, del = k.Delegate,
         st = k.Status, at = k.StatusAt, by = k.StatusBy,
     };
-    private static object Dto(DryEvent e) => new { id = e.Id, chk = e.CheckId, k = e.Kind, f = e.Field, from = e.From, to = e.To, txt = e.Text, at = e.At, who = e.ByName };
-
-    private static async Task<DryEvent> LogAsync(MongoStore db, string ws, string checkId, Ctx c, string kind, string field = "", string from = "", string to = "", string text = "")
+    private static object Dto(DryEvent e) => new
     {
-        var e = new DryEvent { Id = await db.NextIdAsync("dryRunEvents"), WorkspaceId = ws, CheckId = checkId, Kind = kind, Field = field, From = from, To = to, Text = text, By = c.Email, ByName = c.Name };
+        id = e.Id, chk = e.CheckId, k = e.Kind, f = e.Field, from = e.From, to = e.To, txt = e.Text, at = e.At, who = e.ByName,
+        files = (e.Files ?? new()).Select(x => new { id = x.Id, name = x.Name, type = x.Type, size = x.Size }),
+    };
+
+    /// <summary>Files attached to a comment: uploaded by this person through /dryrun/files, at most MaxFiles. null = not allowed.</summary>
+    private static async Task<List<DryFile>?> FilesAsync(MongoStore db, Ctx c, string[]? ids)
+    {
+        var want = (ids ?? Array.Empty<string>()).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct().ToList();
+        if (want.Count == 0) return new();
+        if (want.Count > MaxFiles) return null;
+        var found = await db.Files.Find(x => want.Contains(x.Id) && x.UploadedBy == c.Email)
+            .Project(x => new DryFile { Id = x.Id, Name = x.FileName, Type = x.ContentType, Size = x.Size }).ToListAsync();
+        return found.Count == want.Count ? want.Select(id => found.First(f => f.Id == id)).ToList() : null;
+    }
+
+    private static async Task<DryEvent> LogAsync(MongoStore db, string ws, string checkId, Ctx c, string kind, string field = "", string from = "", string to = "", string text = "", List<DryFile>? files = null)
+    {
+        var e = new DryEvent { Id = await db.NextIdAsync("dryRunEvents"), WorkspaceId = ws, CheckId = checkId, Kind = kind, Field = field, From = from, To = to, Text = text, Files = files ?? new(), By = c.Email, ByName = c.Name };
         await db.DryEvents.InsertOneAsync(e);
         return e;
     }
@@ -130,6 +147,8 @@ public static class DryRunEndpoints
             var st = Statuses.FirstOrDefault(s => s == req.Status);
             if (st == null) return Results.BadRequest(new { message = "Unknown status" });
             var note = Clean(req.Note, MaxComment);
+            var files = await FilesAsync(db, c, req.Files);
+            if (files == null) return Results.BadRequest(new { message = $"Attach up to {MaxFiles} files you uploaded" });
             if ((st is "Fail" or "Conditional") && note.Length == 0) return Results.BadRequest(new { message = $"Add a comment to mark it {st}" });
             if (st == k.Status && note.Length == 0) return Results.Ok(new { check = Dto(k), events = Array.Empty<object>() });
             var now = DateTime.UtcNow; var evs = new List<DryEvent>();
@@ -140,7 +159,7 @@ public static class DryRunEndpoints
                     new FindOneAndUpdateOptions<DryCheck> { ReturnDocument = ReturnDocument.After });
                 evs.Add(await LogAsync(db, ws, id, c, "st", "status", "", st));
             }
-            if (note.Length > 0) evs.Add(await LogAsync(db, ws, id, c, "cm", text: note));
+            if (note.Length > 0 || files.Count > 0) evs.Add(await LogAsync(db, ws, id, c, "cm", text: note, files: files));
             await access.AuditAsync(http.User, ws, "dryrun.status", $"{k.Ref}: {st}");
             return Results.Ok(new { check = Dto(k), events = evs.Select(Dto) });
         });
@@ -151,9 +170,34 @@ public static class DryRunEndpoints
             var k = await db.DryChecks.Find(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted).FirstOrDefaultAsync();
             if (k == null) return Results.NotFound(new { message = "That check is no longer on the list" });
             var text = Clean(req.Text, MaxComment);
-            if (text.Length == 0) return Results.BadRequest(new { message = "Write a comment first" });
-            return Results.Ok(new { events = new[] { Dto(await LogAsync(db, ws, id, c, "cm", text: text)) } });
+            var files = await FilesAsync(db, c, req.Files);
+            if (files == null) return Results.BadRequest(new { message = $"Attach up to {MaxFiles} files you uploaded" });
+            if (text.Length == 0 && files.Count == 0) return Results.BadRequest(new { message = "Write a comment first" });
+            return Results.Ok(new { events = new[] { Dto(await LogAsync(db, ws, id, c, "cm", text: text, files: files)) } });
         });
+
+        // a file for a comment: anyone who can see the checklist may attach (the app-wide upload needs edit rights).
+        // It is stored like the app's other files and read back through GET /api/files/{id}.
+        g.MapPost("/files", async (string ws, HttpRequest request, MongoStore db, AccessService access) =>
+        {
+            var c = await CtxAsync(db, access, request.HttpContext.User, ws); if (c == null) return No("Not allowed");
+            if (!request.HasFormContentType) return Results.BadRequest(new { message = "Send the file as multipart/form-data" });
+            var form = await request.ReadFormAsync();
+            var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+            if (file == null || file.Length == 0) return Results.BadRequest(new { message = "No file" });
+            if (file.Length > MaxFileBytes) return Results.BadRequest(new { message = $"{Path.GetFileName(file.FileName)} is over 15 MB" });
+            using var ms = new MemoryStream();
+            await file.CopyToAsync(ms);
+            var f = new StoredFile
+            {
+                FileName = Clean(Path.GetFileName(file.FileName), 200),
+                ContentType = string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType,
+                Size = file.Length, Data = ms.ToArray(), UploadedBy = c.Email,
+            };
+            if (f.FileName.Length == 0) f.FileName = "file";
+            await db.Files.InsertOneAsync(f);
+            return Results.Ok(new { id = f.Id, name = f.FileName, type = f.ContentType, size = f.Size });
+        }).DisableAntiforgery();
 
         g.MapPost("", async (string ws, CheckRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {

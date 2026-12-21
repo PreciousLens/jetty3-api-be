@@ -8,7 +8,7 @@ namespace Jetty3.Api.Endpoints;
 /// <summary>Dry Run tab: a checklist kept in its own collections (dryRunChecks, dryRunEvents), not in the workspace document,
 /// so several owners can update their checks at the same time without overwriting each other.
 /// Who can do what (Settings › Roles, "Dry Run"):
-///   dry.0 see the checklist and comment · dry.1 update the checks they own (their position code = the check's owner or delegate)
+///   dry.0 see the checklist and comment · dry.1 update the checks they own (their position code or account name = the check's owner or delegate)
 ///   dry.2 update any check's status · dry.3 add, edit and delete checks.
 /// The tab only works where the "dry" module is switched on. Jetty 3 starts from the issued checklist (DryRunSeed).</summary>
 public static class DryRunEndpoints
@@ -20,15 +20,23 @@ public static class DryRunEndpoints
     public record CommentRequest(string? Text, string[]? Files);
     public record CheckRequest(string? Section, string? Title, string? Criteria, string? Owner);
 
-    private const int MaxTitle = 500, MaxCriteria = 4000, MaxComment = 4000, MaxCode = 40, MaxFiles = 6;
+    private const int MaxTitle = 500, MaxCriteria = 4000, MaxComment = 4000, MaxCode = 40, MaxOwner = 120, MaxFiles = 6;
     /// <summary>a stored file is one MongoDB document, which can't be over 16 MB</summary>
     private const long MaxFileBytes = 15L * 1024 * 1024;
     private static int _indexes;
 
-    private sealed record Ctx(string Role, string Ref, bool All, bool Manage, string Email, string Name);
+    /// <summary>Key = the caller's name as an admin set it on their account (or the one derived from their email): checks owned by that name are theirs.</summary>
+    private sealed record Ctx(string Role, string Ref, bool All, bool Manage, string Email, string Name, string Key);
 
     private static string Clean(string? s, int max) { s = (s ?? "").Trim(); return s.Length > max ? s[..max] : s; }
     private static string Code(string? s) => Clean(s, MaxCode).ToUpperInvariant();
+    /// <summary>An owner is a position code (NPO/23, CTR: stored in capitals) or a person's name from the people list (kept as typed).</summary>
+    private static string OwnerOf(string? s)
+    {
+        var o = System.Text.RegularExpressions.Regex.Replace(Clean(s, MaxOwner), @"\s+", " ");
+        return o.Contains('/') || o.Equals("CTR", StringComparison.OrdinalIgnoreCase) ? Code(o) : o;
+    }
+    private static string NameKey(string? s) => System.Text.RegularExpressions.Regex.Replace((s ?? "").Trim(), @"\s+", " ").ToUpperInvariant();
 
     private static async Task EnsureIndexesAsync(MongoStore db)
     {
@@ -49,12 +57,18 @@ public static class DryRunEndpoints
         if (role != WsRoles.Admin && !await db.Modules.Find(x => x.Id == WorkspaceModule.Key(ws, "dry")).AnyAsync()) return null;
         var email = user.Email();
         var me = await db.Users.Find(x => x.Email == email).Project(x => new { x.RefInd, x.DisplayName }).FirstOrDefaultAsync();
-        var name = string.IsNullOrWhiteSpace(me?.DisplayName) ? user.DisplayName() : me.DisplayName;
-        return new Ctx(role, (me?.RefInd ?? "").Trim().ToUpperInvariant(),
-            await access.AllowedAsync(role, ws, "dry.2"), await access.AllowedAsync(role, ws, "dry.3"), email, name);
+        // DisplayName comes from the company directory or the admin, never from the person, so nobody can take over a check by renaming themselves
+        var (dirName, dirRef) = PersonName.Tidy(me?.DisplayName);
+        var name = dirName.Length > 0 ? dirName : PersonName.Tidy(user.DisplayName()).Name;
+        var key = NameKey(dirName.Length > 0 ? dirName : AccessEndpoints.NameFromEmail(email));
+        var myRef = (me?.RefInd ?? "").Trim().ToUpperInvariant();
+        return new Ctx(role, myRef.Length > 0 ? myRef : dirRef,
+            await access.AllowedAsync(role, ws, "dry.2"), await access.AllowedAsync(role, ws, "dry.3"), email, name, key);
     }
 
-    private static bool Owns(Ctx c, DryCheck k) => c.Ref.Length > 0 && (c.Ref == k.Owner.ToUpperInvariant() || c.Ref == k.Delegate.ToUpperInvariant());
+    private static bool Owns(Ctx c, DryCheck k) =>
+        (c.Ref.Length > 0 && (c.Ref == k.Owner.ToUpperInvariant() || c.Ref == k.Delegate.ToUpperInvariant()))
+        || (c.Key.Length > 2 && (c.Key == NameKey(k.Owner) || c.Key == NameKey(k.Delegate)));
 
     private static async Task<bool> CanUpdateAsync(AccessService access, string ws, Ctx c, DryCheck k) =>
         c.All || (Owns(c, k) && await access.AllowedAsync(c.Role, ws, "dry.1"));
@@ -124,17 +138,19 @@ public static class DryRunEndpoints
             await SeedAsync(db, ws);
             var checks = await db.DryChecks.Find(x => x.WorkspaceId == ws && !x.Deleted).ToListAsync();
             var events = await db.DryEvents.Find(x => x.WorkspaceId == ws).SortBy(x => x.Id).Limit(20000).ToListAsync();
-            var people = await db.Users.Find(x => x.RefInd != "" && x.Status != "suspended")
+            // everyone with an account (with or without a position code); the page adds the workspace's own people list
+            var people = await db.Users.Find(x => x.Status != "suspended")
                 .Project(x => new { x.RefInd, x.DisplayName, x.Email, x.Department }).ToListAsync();
             http.Response.Headers["Cache-Control"] = "no-store";
             return Results.Ok(new
             {
-                me = new { name = c.Name, @ref = c.Ref, all = c.All, manage = c.Manage, own = await access.AllowedAsync(c.Role, ws, "dry.1") },
+                me = new { name = c.Name, key = c.Key, @ref = c.Ref, all = c.All, manage = c.Manage, own = await access.AllowedAsync(c.Role, ws, "dry.1") },
                 checks = checks.Select(Dto),
                 events = events.Select(Dto),
-                people = people.Where(p => !string.IsNullOrWhiteSpace(p.RefInd))
-                    .Select(p => new { @ref = p.RefInd.Trim().ToUpperInvariant(), n = string.IsNullOrWhiteSpace(p.DisplayName) ? AccessEndpoints.NameFromEmail(p.Email) : p.DisplayName, d = p.Department })
-                    .GroupBy(p => p.@ref).Select(x => x.First()),
+                people = people
+                    .Select(p => { var (n, r) = PersonName.Tidy(p.DisplayName); var code = (p.RefInd ?? "").Trim().ToUpperInvariant();
+                        return new { @ref = code.Length > 0 ? code : r, n = n.Length > 0 ? n : AccessEndpoints.NameFromEmail(p.Email), d = p.Department }; })
+                    .GroupBy(p => p.@ref.Length > 0 ? p.@ref : "\u0001" + NameKey(p.n)).Select(x => x.First()),
             });
         });
 
@@ -207,7 +223,7 @@ public static class DryRunEndpoints
             var k = new DryCheck
             {
                 Id = Guid.NewGuid().ToString("N"), WorkspaceId = ws, Section = sec, Ref = await NextRefAsync(db, ws, sec),
-                Title = title, Criteria = Clean(req.Criteria, MaxCriteria), Owner = Code(req.Owner), CreatedBy = c.Email,
+                Title = title, Criteria = Clean(req.Criteria, MaxCriteria), Owner = OwnerOf(req.Owner), CreatedBy = c.Email,
             };
             await db.DryChecks.InsertOneAsync(k);
             var e = await LogAsync(db, ws, k.Id, c, "ed", "add");
@@ -234,7 +250,7 @@ public static class DryRunEndpoints
             }
             if (req.Owner != null)
             {
-                var o = Code(req.Owner);
+                var o = OwnerOf(req.Owner);
                 if (o != k.Owner) { u.Add(B.Set(x => x.Owner, o)); evs.Add(await LogAsync(db, ws, id, c, "ed", "owner", k.Owner, o)); }
             }
             if (req.Section != null && req.Section != k.Section)

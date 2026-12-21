@@ -58,7 +58,7 @@ public static class PermissionCatalog
 public static class Modules
 {
     public static readonly string[] All = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs", "dry", "cool", "cert" };
-    public static readonly string[] Jetty3Default = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs", "cool" };
+    public static readonly string[] Jetty3Default = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs", "dry", "cool" };
     public static readonly string[] NewDefault = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs" };
 }
 

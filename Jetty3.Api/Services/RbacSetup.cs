@@ -70,6 +70,21 @@ public static class RbacSetup
         await db.GroupRoles.ReplaceOneAsync(x => x.Id == gr.Id, gr, new ReplaceOptions { IsUpsert = true });
     }
 
+    /// <summary>
+    /// Dry Run is on for Jetty 3 from the start. This switches it on once for a Jetty 3 that was set up before the module
+    /// existed; the audit entry marks it done, so if an admin later switches Dry Run off it stays off.
+    /// </summary>
+    public static async Task EnableDryRunOnceAsync(MongoStore db, ILogger log)
+    {
+        const string done = "module.default.dry";
+        if (await db.Audit.Find(x => x.Action == done).AnyAsync()) return;
+        var id = WorkspaceModule.Key(Ws.Jetty3, "dry");
+        await db.Modules.ReplaceOneAsync(x => x.Id == id,
+            new WorkspaceModule { WorkspaceId = Ws.Jetty3, Module = "dry", Id = id }, new ReplaceOptions { IsUpsert = true });
+        await db.InsertAuditAsync(new AuditEntry { Actor = "system", ActorName = "System", WorkspaceId = Ws.Jetty3, Action = done, Detail = "Dry Run switched on for Jetty 3 (on by default)" });
+        log.LogInformation("Dry Run module switched on for Jetty 3");
+    }
+
     public static async Task InitAsync(MongoStore db, IConfiguration cfg, ILogger log)
     {
         if (await db.Groups.Find(FilterDefinition<AccessGroup>.Empty).AnyAsync())

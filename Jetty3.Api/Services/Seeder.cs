@@ -28,6 +28,12 @@ public static class Seeder
         }
     }
 
+    private static async Task DryRunOnAsync(MongoStore db, ILogger log)
+    {
+        try { await RbacSetup.EnableDryRunOnceAsync(db, log); }
+        catch (Exception ex) { log.LogWarning(ex, "Dry Run module not switched on (will retry on next start)"); }
+    }
+
     public static async Task RunAsync(IServiceProvider services)
     {
         using var scope = services.CreateScope();
@@ -49,6 +55,7 @@ public static class Seeder
             await RbacSetup.InitAsync(db, cfg, log);
             await RbacSetup.SyncConfiguredAdminAsync(db, cfg, log);
             await RbacSetup.RemoveListedAsync(db, cfg, log);
+            await DryRunOnAsync(db, log);
             return;
         }
 
@@ -78,6 +85,7 @@ public static class Seeder
             new ReplaceOptions { IsUpsert = true });
         log.LogInformation("Loaded starting data ({Bytes} bytes)", json.Length);
         await RbacSetup.InitAsync(db, cfg, log);
+        await DryRunOnAsync(db, log);
         await RbacSetup.SyncConfiguredAdminAsync(db, cfg, log);
         await RbacSetup.RemoveListedAsync(db, cfg, log);
     }

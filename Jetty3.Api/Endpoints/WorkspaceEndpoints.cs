@@ -136,6 +136,21 @@ public static class WorkspaceEndpoints
             return Results.Ok(new { version = s.Version, updatedAt = s.UpdatedAt, updatedBy = s.UpdatedBy, data = AccessEndpoints.Raw(s.Json) });
         });
 
+        // the people directory for the app's people pickers: everyone with an account (not suspended), for anyone who can open
+        // the workspace. Tidy name ("Oliver Arinze"), position code and department only, no emails.
+        g.MapGet("/{id}/directory", async (string id, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            if (!await access.CanReadAsync(http.User, id)) return Results.Json(new { message = "You don't have access to this workspace" }, statusCode: 403);
+            var users = await db.Users.Find(x => x.Status != "suspended").Project(x => new { x.RefInd, x.DisplayName, x.Email, x.Department }).ToListAsync();
+            http.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Ok(users
+                .Select(p => { var (n, r) = PersonName.Tidy(p.DisplayName); var code = (p.RefInd ?? "").Trim().ToUpperInvariant();
+                    return new { n = n.Length > 0 ? n : AccessEndpoints.NameFromEmail(p.Email ?? ""), @ref = code.Length > 0 ? code : r, d = p.Department ?? "" }; })
+                .Where(p => p.n.Length > 0)
+                .GroupBy(p => System.Text.RegularExpressions.Regex.Replace(p.n, @"\s+", " ").ToUpperInvariant()).Select(x => x.First())
+                .OrderBy(p => p.n, StringComparer.OrdinalIgnoreCase));
+        });
+
         g.MapGet("/{id}/state/version", async (string id, MongoStore db, AccessService access, HttpContext http) =>
         {
             if (!await access.CanReadAsync(http.User, id)) return Results.Json(new { message = "Not allowed" }, statusCode: 403);

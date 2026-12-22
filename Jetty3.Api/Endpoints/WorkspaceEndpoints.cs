@@ -16,7 +16,9 @@ public static class WorkspaceEndpoints
     private static object Dto(Workspace w, string? role, string ownerEmail, string ownerName, IEnumerable<string> mods) => new
     {
         id = w.Id, name = w.Name, icon = w.Icon, col = w.Color,
-        owner = ownerName, ownerEmail, role, mods,
+        owner = ownerName, ownerEmail, mods,
+        // a custom role is sent as what it works like, with its own name beside it for display
+        role = WsRoles.Effective(role) ?? role, roleName = WsRoles.NameOf(role),
         createdBy = w.CreatedBy, createdAt = w.CreatedAt, updatedAt = w.UpdatedAt,
         definition = JsonSerializer.Deserialize<JsonElement>(string.IsNullOrWhiteSpace(w.Definition) ? "{}" : w.Definition),
     };

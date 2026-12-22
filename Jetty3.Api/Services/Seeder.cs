@@ -44,6 +44,8 @@ public static class Seeder
 
         try { await db.EnsureIndexesAsync(); }
         catch (Exception ex) { log.LogWarning(ex, "Mongo index ensure failed (will retry on next start)"); }
+        try { await db.LoadCustomRolesAsync(); }
+        catch (Exception ex) { log.LogWarning(ex, "Custom roles not loaded yet (loaded again on first sign-in)"); }
         try { await SeedFilesAsync(db, env, log); }
         catch (Exception ex) { log.LogWarning(ex, "Seed files skipped"); }
 

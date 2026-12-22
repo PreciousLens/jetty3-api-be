@@ -50,7 +50,7 @@ public static class PermissionCatalog
     public static bool Default(string key, string role)
     {
         if (!ByKey.TryGetValue(key, out var p)) return false;
-        var i = Array.IndexOf(WsRoles.All, role);
+        var i = Array.IndexOf(WsRoles.All, WsRoles.Effective(role)); // a custom role starts from its base's defaults
         return i >= 0 && p.Defaults[i];
     }
 }
@@ -97,6 +97,7 @@ public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessServ
         var email = user.Email(); var res = new Dictionary<string, string>();
         if (email.Length == 0) return res;
         await EnsureAdminAsync(user);
+        if (!WsRoles.CustomLoaded) await db.LoadCustomRolesAsync();
         var u = await UserAsync(email);
         if (u?.Status == "suspended" || (u?.AccessEnds is { } end && end.Date < DateTime.UtcNow.Date)) return res;
         var all = await db.Workspaces.Find(FilterDefinition<Workspace>.Empty).Project(x => x.Id).ToListAsync();

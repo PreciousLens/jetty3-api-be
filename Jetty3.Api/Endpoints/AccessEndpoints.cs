@@ -39,6 +39,7 @@ public static partial class AccessEndpoints
     [GeneratedRegex(@"^[^@\s]+@[^@\s]+\.[a-z]{2,}$")] private static partial Regex EmailRx();
     [GeneratedRegex(@"^[a-z0-9-]+(\.[a-z0-9-]+)+$")] private static partial Regex DomainRx();
     [GeneratedRegex(@"^[A-Za-z0-9_-]{1,64}$")] private static partial Regex IdRx();
+    [GeneratedRegex(@"^c-[a-z0-9]{4,24}$")] private static partial Regex RoleIdRx();
 
     public static void MapAccessEndpoints(this IEndpointRouteBuilder app)
     {
@@ -223,6 +224,8 @@ public static partial class AccessEndpoints
         var auditFilter = Builders<AuditEntry>.Filter.Type(x => x.Id, BsonType.Int64);
         if (!c.IsAdmin) auditFilter &= Builders<AuditEntry>.Filter.In(x => x.WorkspaceId, visIds);
 
+        var customs = await db.LoadCustomRolesAsync(); // also refreshes the server's copy
+        var roleIds = WsRoles.All.Concat(customs.Select(x => x.Id)).ToList();
         var membersTask = db.Members.Find(FilterDefinition<WorkspaceMember>.Empty).ToListAsync();
         var modsTask = db.Modules.Find(FilterDefinition<WorkspaceModule>.Empty).ToListAsync();
         var usersTask = db.Users.Find(FilterDefinition<AppUser>.Empty).ToListAsync();
@@ -246,7 +249,7 @@ public static partial class AccessEndpoints
 
         var permM = new Dictionary<string, Dictionary<string, bool>>();
         foreach (var p in PermissionCatalog.All)
-            permM[p.Key] = WsRoles.All.ToDictionary(r => r, r => perms.FirstOrDefault(x => x.Scope == "*" && x.Role == r && x.Permission == p.Key)?.Allowed ?? PermissionCatalog.Default(p.Key, r));
+            permM[p.Key] = roleIds.ToDictionary(r => r, r => perms.FirstOrDefault(x => x.Scope == "*" && x.Role == r && x.Permission == p.Key)?.Allowed ?? PermissionCatalog.Default(p.Key, r));
         var permOv = vis.ToDictionary(w => w.Id, w => perms.Where(x => x.Scope == w.Id && x.Role != Reviewed).ToDictionary(x => $"{x.Permission}|{x.Role}", x => x.Allowed));
 
         return new
@@ -274,6 +277,8 @@ public static partial class AccessEndpoints
                 r = groles.Where(x => x.GroupId == gr.Id && visIds.Contains(x.WorkspaceId)).ToDictionary(x => x.WorkspaceId, x => x.Role),
             }),
             LOG = audit.Select(a => new { t = new DateTimeOffset(DateTime.SpecifyKind(a.At, DateTimeKind.Utc)).ToUnixTimeMilliseconds(), who = string.IsNullOrEmpty(a.ActorName) ? a.Actor : a.ActorName, m = a.Detail, ws = a.WorkspaceId }),
+            // custom roles (everyone sees them so names show; only the administrator can change them)
+            ROLES = customs.Select(x => new { id = x.Id, n = x.Name, d = x.Description, @base = x.Base }),
             PERM = new { M = permM, OV = permOv, reviewed = perms.Where(x => x.Role == Reviewed).Select(x => x.Permission).ToList() },
             reqs = reqs.Select(r => new { e = r.Email, n = r.Name, at = r.At.ToString("o"), day = FollowUps.DayTime(cfg, r.At), st = r.Status }),
         };
@@ -303,6 +308,53 @@ public static partial class AccessEndpoints
         var modsAll = await db.Modules.Find(FilterDefinition<WorkspaceModule>.Empty).ToListAsync();
         string NameOf(string e) => users.TryGetValue(e, out var u) && !string.IsNullOrWhiteSpace(u.DisplayName) ? PersonName.Clean(u.DisplayName) : NameFromEmail(e);
 
+        // ---------- custom roles: adds and changes first, so this same save can give them to people ----------
+        var roles = await db.CustomRoles.Find(FilterDefinition<CustomRole>.Empty).ToListAsync();
+        var roleBase = WsRoles.All.ToDictionary(r => r, r => r);
+        foreach (var r in roles.Where(x => WsRoles.Bases.Contains(x.Base))) roleBase[r.Id] = r.Base;
+        string RoleName(string r) => roles.FirstOrDefault(x => x.Id == r)?.Name ?? r;
+        var dirtyRoles = new HashSet<CustomRole>(); var goneRoles = new List<CustomRole>();
+        var rolesArr = body["ROLES"] as JsonArray;
+        if (rolesArr != null)
+        {
+            var seenRoles = new HashSet<string>();
+            foreach (var rn in rolesArr)
+            {
+                var id = Str(rn, "id"); var name = Str(rn, "n"); var desc = Str(rn, "d"); var bs = Str(rn, "base");
+                var cur = roles.FirstOrDefault(x => x.Id == id);
+                if (cur != null && !seenRoles.Add(id)) continue;
+                if (cur != null && name == cur.Name && desc == cur.Description && bs == cur.Base) continue;
+                Need(c.IsAdmin, "Only the administrator can add or change roles");
+                if (name.Length == 0) throw new ArgumentException("Give the role a name");
+                if (name.Length > 40) throw new ArgumentException("Keep the role's name to 40 characters");
+                if (desc.Length > 200) throw new ArgumentException("Keep what the role is for to 200 characters");
+                if (WsRoles.All.Concat(new[] { WsRoles.Admin, "Administrator" }).Any(x => x.Equals(name, StringComparison.OrdinalIgnoreCase))
+                    || roles.Any(x => x.Id != id && x.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+                    throw new ArgumentException($"There's already a role called “{name}”");
+                if (cur == null)
+                {
+                    if (!RoleIdRx().IsMatch(id)) throw new ArgumentException("That new role has no valid id");
+                    if (!WsRoles.Bases.Contains(bs)) throw new ArgumentException("A new role works like an Editor, a Contributor or a Viewer");
+                    if (roles.Count >= 20) throw new ArgumentException("There can be at most 20 added roles");
+                    cur = new CustomRole { Id = id, Name = name, Description = desc, Base = bs, CreatedAt = now, CreatedBy = c.Email };
+                    roles.Add(cur); seenRoles.Add(id); roleBase[id] = bs; dirtyRoles.Add(cur);
+                    log.Add((null, "role.add", $"Added the role {name} (works like {bs})"));
+                }
+                else
+                {
+                    if (bs.Length > 0 && bs != cur.Base) throw new ArgumentException($"What {cur.Name} works like can't be changed; add a new role instead");
+                    if (name != cur.Name) log.Add((null, "role.update", $"Renamed the role {cur.Name} to {name}"));
+                    if (desc != cur.Description) log.Add((null, "role.update", $"Changed what the role {name} is for"));
+                    cur.Name = name; cur.Description = desc; dirtyRoles.Add(cur);
+                }
+            }
+            foreach (var r in roles.Where(x => !seenRoles.Contains(x.Id)).ToList())
+            {
+                Need(c.IsAdmin, "Only the administrator can delete roles");
+                goneRoles.Add(r); dirtyRoles.Remove(r);
+            }
+        }
+
         // ---------- people ----------
         var newOwner = new Dictionary<string, string>();
         if (body["P"] is JsonArray people)
@@ -321,7 +373,7 @@ public static partial class AccessEndpoints
                     {
                         var role = rv is JsonValue v && v.TryGetValue<string>(out var s) ? s : "";
                         if (role.Length == 0) continue;
-                        if (!WsRoles.All.Contains(role)) throw new ArgumentException($"Unknown role “{role}”");
+                        if (!roleBase.ContainsKey(role)) throw new ArgumentException($"Unknown role “{role}”");
                         want[ws] = role;
                     }
 
@@ -370,7 +422,7 @@ public static partial class AccessEndpoints
                     else if (m == null) { m = new WorkspaceMember { WorkspaceId = ws, Email = email, Role = wv, UpdatedAt = now, UpdatedBy = c.Email }; dirtyMembers.Add(m); members.Add(m); }
                     else { m.Role = wv; m.UpdatedAt = now; m.UpdatedBy = c.Email; dirtyMembers.Add(m); }
                     if (wv == WsRoles.Owner) newOwner[ws] = email;
-                    log.Add((ws, "role", $"{NameOf(email)} · {wsName(ws)}: {wv ?? "default (follows their group)"}"));
+                    log.Add((ws, "role", $"{NameOf(email)} · {wsName(ws)}: {(wv == null ? "default (follows their group)" : RoleName(wv))}"));
                 }
             }
 
@@ -470,7 +522,7 @@ public static partial class AccessEndpoints
             var rows = await db.Permissions.Find(FilterDefinition<RolePermission>.Empty).ToListAsync();
             if (perm["M"] is JsonObject pm)
                 foreach (var p in PermissionCatalog.All)
-                    foreach (var role in WsRoles.All)
+                    foreach (var role in roleBase.Keys)
                     {
                         if (pm[p.Key]?[role] is not JsonValue v || !v.TryGetValue<bool>(out var want)) continue;
                         if (PermissionCatalog.Locked(p.Key, role)) continue;
@@ -481,7 +533,7 @@ public static partial class AccessEndpoints
                         if (want == PermissionCatalog.Default(p.Key, role)) { gonePerms.Add(row!.Id); dirtyPerms.Remove(row); rows.Remove(row); }
                         else if (row == null) { row = new RolePermission { Scope = "*", Role = role, Permission = p.Key, Allowed = want }; dirtyPerms.Add(row); rows.Add(row); }
                         else { row.Allowed = want; dirtyPerms.Add(row); }
-                        log.Add((null, "permission", $"All workspaces · {role}: “{p.Label}” turned {(want ? "on" : "off")}"));
+                        log.Add((null, "permission", $"All workspaces · {RoleName(role)}: “{p.Label}” turned {(want ? "on" : "off")}"));
                     }
             if (perm["OV"] is JsonObject ov)
                 foreach (var ws in vis.Keys)
@@ -493,16 +545,16 @@ public static partial class AccessEndpoints
                     var cur = rows.Where(x => x.Scope == ws && x.Role != Reviewed).ToList();
                     foreach (var k in wantMap.Keys.Union(cur.Select(x => $"{x.Permission}|{x.Role}")).ToList())
                     {
-                        var parts = k.Split('|'); if (parts.Length != 2 || !PermissionCatalog.ByKey.TryGetValue(parts[0], out var p) || !WsRoles.All.Contains(parts[1])) continue;
+                        var parts = k.Split('|'); if (parts.Length != 2 || !PermissionCatalog.ByKey.TryGetValue(parts[0], out var p) || !roleBase.ContainsKey(parts[1])) continue;
                         if (PermissionCatalog.Locked(parts[0], parts[1])) continue;
                         var row = cur.FirstOrDefault(x => x.Permission == parts[0] && x.Role == parts[1]);
                         bool? want = wantMap.TryGetValue(k, out var w) ? w : null;
                         if (row?.Allowed == want) continue;
                         Need(CanWs(ws), "You can only fine-tune permissions in a workspace you own");
-                        if (want == null) { gonePerms.Add(row!.Id); dirtyPerms.Remove(row); rows.Remove(row); log.Add((ws, "permission", $"{wsName(ws)} · {parts[1]}: “{p.Label}” follows all workspaces")); continue; }
+                        if (want == null) { gonePerms.Add(row!.Id); dirtyPerms.Remove(row); rows.Remove(row); log.Add((ws, "permission", $"{wsName(ws)} · {RoleName(parts[1])}: “{p.Label}” follows all workspaces")); continue; }
                         if (row == null) { row = new RolePermission { Scope = ws, Role = parts[1], Permission = parts[0], Allowed = want.Value }; dirtyPerms.Add(row); rows.Add(row); }
                         else { row.Allowed = want.Value; dirtyPerms.Add(row); }
-                        log.Add((ws, "permission", $"{wsName(ws)} · {parts[1]}: “{p.Label}” turned {(want.Value ? "on" : "off")}"));
+                        log.Add((ws, "permission", $"{wsName(ws)} · {RoleName(parts[1])}: “{p.Label}” turned {(want.Value ? "on" : "off")}"));
                     }
                 }
             if (perm["reviewed"] is JsonArray rv)
@@ -513,6 +565,24 @@ public static partial class AccessEndpoints
                         dirtyPerms.Add(new RolePermission { Scope = "*", Role = Reviewed, Permission = k, Allowed = true });
                         log.Add((null, "permission", $"Reviewed defaults for the new module “{ModLabel[k]}”"));
                     }
+        }
+
+        // ---------- custom roles being deleted: refused while anyone still has one ----------
+        if (goneRoles.Count > 0)
+        {
+            var gone = goneRoles.Select(x => x.Id).ToHashSet();
+            var held = members.Where(x => gone.Contains(x.Role)).ToList();
+            if (held.Count > 0)
+            {
+                var r = goneRoles.First(x => x.Id == held[0].Role);
+                throw new ArgumentException($"{r.Name} can't be deleted while {held.Count} {(held.Count == 1 ? "person has" : "people have")} it. Give them another role first.");
+            }
+            if (await db.GroupRoles.Find(x => gone.Contains(x.Role)).AnyAsync()) throw new ArgumentException("A company group still gives that role");
+            // its permission ticks go with it
+            var permRows = await db.Permissions.Find(x => gone.Contains(x.Role)).ToListAsync();
+            foreach (var row in permRows) { gonePerms.Add(row.Id); dirtyPerms.RemoveWhere(x => x.Id == row.Id); }
+            dirtyPerms.RemoveWhere(x => gone.Contains(x.Role));
+            foreach (var r in goneRoles) log.Add((null, "role.remove", $"Deleted the role {r.Name}"));
         }
 
         // ---------- write: removals first, then upserts, then the audit trail ----------
@@ -528,6 +598,9 @@ public static partial class AccessEndpoints
         foreach (var gr in dirtyGroups) await db.Groups.ReplaceOneAsync(x => x.Id == gr.Id, gr, upsert);
         foreach (var gr in dirtyGroupRoles) { gr.EnsureId(); await db.GroupRoles.ReplaceOneAsync(x => x.Id == gr.Id, gr, upsert); }
         foreach (var p in dirtyPerms) { p.EnsureId(); await db.Permissions.ReplaceOneAsync(x => x.Id == p.Id, p, upsert); }
+        foreach (var r in goneRoles) await db.CustomRoles.DeleteOneAsync(x => x.Id == r.Id);
+        foreach (var r in dirtyRoles) await db.CustomRoles.ReplaceOneAsync(x => x.Id == r.Id, r, upsert);
+        if (goneRoles.Count > 0 || dirtyRoles.Count > 0) await db.LoadCustomRolesAsync();
         foreach (var (ws, action, detail) in log)
             await db.InsertAuditAsync(new AuditEntry { At = now, Actor = c.Email, ActorName = c.Name, WorkspaceId = ws, Action = action, Detail = detail.Length > 2000 ? detail[..2000] : detail });
     }

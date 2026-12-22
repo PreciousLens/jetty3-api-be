@@ -168,7 +168,11 @@ public static class AuthEndpoints
             {
                 email = myEmail, name = http.User.DisplayName(), role,
                 canEdit = WsRoles.CanWrite(j3), isOwner = WsRoles.CanManage(j3), authType = http.User.AuthType(),
-                isAdmin, roles, prefs = AccessEndpoints.Raw(prefs?.Json ?? "{}"),
+                // roles: what each role works like (the page's rules only know the built-in roles);
+                // roleNames: the name to show where a custom role is held
+                isAdmin, roles = roles.ToDictionary(x => x.Key, x => WsRoles.Effective(x.Value) ?? x.Value),
+                roleNames = roles.Where(x => WsRoles.IsCustom(x.Value)).ToDictionary(x => x.Key, x => WsRoles.NameOf(x.Value)),
+                prefs = AccessEndpoints.Raw(prefs?.Json ?? "{}"),
                 department = self?.Department ?? "",
                 refInd = self?.RefInd ?? "",
                 suspended = self?.Status == "suspended" || (self?.AccessEnds is { } end && end.Date < DateTime.UtcNow.Date),

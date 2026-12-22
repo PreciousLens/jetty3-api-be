@@ -20,6 +20,7 @@ public sealed class MongoStore
     public IMongoCollection<GroupRole> GroupRoles => _db.GetCollection<GroupRole>("groupRoles");
     public IMongoCollection<WorkspaceModule> Modules => _db.GetCollection<WorkspaceModule>("workspaceModules");
     public IMongoCollection<RolePermission> Permissions => _db.GetCollection<RolePermission>("rolePermissions");
+    public IMongoCollection<CustomRole> CustomRoles => _db.GetCollection<CustomRole>("customRoles");
     public IMongoCollection<AuditEntry> Audit => _db.GetCollection<AuditEntry>("auditLog");
     public IMongoCollection<UserPref> Prefs => _db.GetCollection<UserPref>("userPrefs");
     public IMongoCollection<WorkspaceState> WsStates => _db.GetCollection<WorkspaceState>("workspaceStates");
@@ -32,6 +33,14 @@ public sealed class MongoStore
 
     public async Task PingAsync(CancellationToken ct = default) =>
         await _db.Client.GetDatabase("admin").RunCommandAsync((Command<BsonDocument>)"{ping:1}", cancellationToken: ct);
+
+    /// <summary>Reads the administrator's custom roles into WsRoles (start-up, first use, and after each change).</summary>
+    public async Task<List<CustomRole>> LoadCustomRolesAsync(CancellationToken ct = default)
+    {
+        var list = await CustomRoles.Find(FilterDefinition<CustomRole>.Empty).SortBy(x => x.CreatedAt).ToListAsync(ct);
+        WsRoles.SetCustom(list);
+        return list;
+    }
 
     public async Task EnsureIndexesAsync(CancellationToken ct = default)
     {

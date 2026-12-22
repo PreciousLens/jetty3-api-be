@@ -27,7 +27,7 @@ public static class EditAudit
         try
         {
             var role = await access.RoleInAsync(user, ws);
-            if (role != WsRoles.Contributor) return;
+            if (WsRoles.Effective(role) != WsRoles.Contributor) return; // custom roles that work like a Contributor too
             if (JsonNode.Parse(before) is not JsonObject a || JsonNode.Parse(after) is not JsonObject b) return;
             var email = (user.Email() ?? "").Trim().ToLowerInvariant();
             var names = FollowUps.NamesOf(b, email, user.DisplayName());

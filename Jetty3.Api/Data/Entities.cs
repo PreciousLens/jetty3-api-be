@@ -34,8 +34,41 @@ public static class WsRoles
     public const string Admin = "Admin", Owner = "Owner", Editor = "Editor", Contributor = "Contributor", Viewer = "Viewer", Signatory = "Signatory";
     public static readonly string[] All = { Owner, Editor, Contributor, Viewer, Signatory };
     public static readonly string[] ForGroups = { Contributor, Viewer };
-    public static bool CanWrite(string? r) => r is Admin or Owner or Editor or Contributor;
-    public static bool CanManage(string? r) => r is Admin or Owner;
+    /// <summary>What an administrator-made role can be based on ("works like"); fixed when the role is made.</summary>
+    public static readonly string[] Bases = { Editor, Contributor, Viewer };
+    public static bool CanWrite(string? r) => Effective(r) is Admin or Owner or Editor or Contributor;
+    public static bool CanManage(string? r) => Effective(r) is Admin or Owner;
+
+    /// <summary>Custom roles: id ("c-…") → the built-in role it works like. Loaded at start-up and after every change
+    /// (one server instance). An id that isn't loaded counts as no role at all, so a missed load never grants anything.</summary>
+    private static volatile Dictionary<string, string> _custom = new();
+    public static bool CustomLoaded { get; private set; }
+    public static void SetCustom(IEnumerable<CustomRole> roles)
+    {
+        var ok = roles.Where(x => Bases.Contains(x.Base)).ToList();
+        _names = ok.ToDictionary(x => x.Id, x => x.Name);
+        _custom = ok.ToDictionary(x => x.Id, x => x.Base);
+        CustomLoaded = true;
+    }
+    private static volatile Dictionary<string, string> _names = new();
+    /// <summary>The name people see: a custom role's name, else the role itself.</summary>
+    public static string? NameOf(string? r) => r != null && _names.TryGetValue(r, out var n) ? n : r;
+    public static bool IsCustom(string? r) => r != null && _custom.ContainsKey(r);
+    /// <summary>The built-in role this role behaves as: itself for a built-in role, the base for a custom role, else null.</summary>
+    public static string? Effective(string? r) => r == null ? null : r == Admin || All.Contains(r) ? r : _custom.GetValueOrDefault(r);
+    public static bool IsKnown(string? r) => r != null && (All.Contains(r) || _custom.ContainsKey(r));
+}
+
+/// <summary>A role the administrator added (Settings › Roles &amp; Permissions › Add role). People's role cells and
+/// permission rows store its Id, so renaming it changes nothing else. Base ("works like") never changes.</summary>
+public class CustomRole
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("name")] public string Name { get; set; } = "";
+    [BsonElement("description")] public string Description { get; set; } = "";
+    [BsonElement("base")] public string Base { get; set; } = WsRoles.Viewer;
+    [BsonElement("createdAt")] public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    [BsonElement("createdBy")] public string CreatedBy { get; set; } = "";
 }
 
 public static class Ws { public const string Jetty3 = "j3"; }

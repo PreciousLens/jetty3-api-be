@@ -30,7 +30,7 @@ public static class StateEndpoints
             return s == null ? Results.NotFound() : Results.Ok(new { version = s.Version, updatedAt = s.UpdatedAt, updatedBy = s.UpdatedBy });
         });
 
-        g.MapPut("", async (SaveRequest req, bool? force, MongoStore db, AccessService access, HttpContext http, IConfiguration cfg, NotifyQueue notify) =>
+        g.MapPut("", async (SaveRequest req, bool? force, MongoStore db, AccessService access, HttpContext http, IConfiguration cfg, NotifyQueue notify, ILoggerFactory lf) =>
         {
             if (!await access.CanEditAsync(http.User)) return Results.Json(new { message = "View only" }, statusCode: 403);
             if (force == true && !await access.IsOwnerAsync(http.User)) return Results.Json(new { message = "Owner only" }, statusCode: 403);
@@ -67,6 +67,8 @@ public static class StateEndpoints
                 }
             }
             await PruneAsync(db, cfg.GetValue("State:KeepVersions", 500));
+            // log only: did a Contributor change something their role doesn't allow? (see EditAudit)
+            await EditAudit.CheckAsync(Ws.Jetty3, before, saved.Json, http.User, access, lf.CreateLogger("EditAudit"));
             notify.Enqueue(Ws.Jetty3, before, saved.Json, by);
             return Results.Ok(new { version = saved.Version, updatedAt = saved.UpdatedAt });
         });

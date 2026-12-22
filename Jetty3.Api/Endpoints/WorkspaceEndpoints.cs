@@ -158,7 +158,7 @@ public static class WorkspaceEndpoints
             return Results.Ok(s == null ? new { version = 0, updatedAt = DateTime.MinValue, updatedBy = "" } : new { version = s.Version, updatedAt = s.UpdatedAt, updatedBy = s.UpdatedBy });
         });
 
-        g.MapPut("/{id}/state", async (string id, SaveRequest req, bool? force, MongoStore db, AccessService access, HttpContext http, IConfiguration cfg, NotifyQueue notify) =>
+        g.MapPut("/{id}/state", async (string id, SaveRequest req, bool? force, MongoStore db, AccessService access, HttpContext http, IConfiguration cfg, NotifyQueue notify, ILoggerFactory lf) =>
         {
             if (!await db.Workspaces.Find(x => x.Id == id).AnyAsync()) return Results.NotFound();
             if (!await access.CanEditAsync(http.User, id)) return Results.Json(new { message = "View only" }, statusCode: 403);
@@ -200,6 +200,8 @@ public static class WorkspaceEndpoints
                 var cutoff = await db.WsHistory.Find(x => x.WorkspaceId == id).SortByDescending(x => x.Id).Skip(keep).Project(x => x.Id).FirstOrDefaultAsync();
                 if (cutoff > 0) await db.WsHistory.DeleteManyAsync(x => x.WorkspaceId == id && x.Id <= cutoff);
             }
+            // log only: did a Contributor change something their role doesn't allow? (see EditAudit)
+            await EditAudit.CheckAsync(id, before, json, http.User, access, lf.CreateLogger("EditAudit"));
             notify.Enqueue(id, before, json, me); // "assigned to me" / "marked done" emails
             return Results.Ok(new { version = saved.Version, updatedAt = saved.UpdatedAt });
         });

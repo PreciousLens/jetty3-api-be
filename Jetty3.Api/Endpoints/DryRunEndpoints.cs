@@ -195,7 +195,7 @@ public static class DryRunEndpoints
             return Results.Ok(new { events = new[] { Dto(await LogAsync(db, ws, id, c, "cm", text: text, files: files), c.Email) } });
         });
 
-        // edit a comment: only the person who wrote it, and only its text (its files and time stay; it is marked edited)
+        // edit a comment: only the person who wrote it. Its text, and its files when a list is sent (no list keeps them); its time stays and it is marked edited
         g.MapPut("/{id}/comments/{eid:long}", async (string ws, string id, long eid, CommentRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
             var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
@@ -204,10 +204,13 @@ public static class DryRunEndpoints
             if (e == null) return Results.NotFound(new { message = "That comment is no longer there" });
             if (!IsWriter(e, c.Email)) return No("Only the person who wrote a comment can edit it");
             var text = Clean(req.Text, MaxComment);
-            if (text.Length == 0 && (e.Files?.Count ?? 0) == 0) return Results.BadRequest(new { message = "A comment can't be empty" });
-            if (text == e.Text) return Results.Ok(new { events = new[] { Dto(e, c.Email) } });
+            var files = req.Files == null ? (e.Files ?? new()) : await FilesAsync(db, c, req.Files);
+            if (files == null) return Results.BadRequest(new { message = $"Attach up to {MaxFiles} files you uploaded" });
+            if (text.Length == 0 && files.Count == 0) return Results.BadRequest(new { message = "A comment can't be empty" });
+            var same = (e.Files ?? new()).Select(f => f.Id).SequenceEqual(files.Select(f => f.Id));
+            if (text == e.Text && same) return Results.Ok(new { events = new[] { Dto(e, c.Email) } });
             e = await db.DryEvents.FindOneAndUpdateAsync(x => x.Id == eid && x.WorkspaceId == ws,
-                Builders<DryEvent>.Update.Set(x => x.Text, text).Set(x => x.EditedAt, DateTime.UtcNow),
+                Builders<DryEvent>.Update.Set(x => x.Text, text).Set(x => x.Files, files).Set(x => x.EditedAt, DateTime.UtcNow),
                 new FindOneAndUpdateOptions<DryEvent> { ReturnDocument = ReturnDocument.After });
             if (e == null) return Results.NotFound(new { message = "That comment is no longer there" });
             await access.AuditAsync(http.User, ws, "dryrun.comment.edit", $"comment {eid}");

@@ -4,17 +4,18 @@ using MongoDB.Driver;
 
 namespace Jetty3.Api.Endpoints;
 
-/// <summary>Review and resolve (build step k). While a procedure is in review its named reviewers only suggest: nothing they
-/// do changes the document. Each suggestion (new wording, limits, hold point, action parties, a note or picture, a new
-/// step, deleting a step) and each comment thread is kept on the procedure. The author accepts (the change is applied to
-/// the document, which is numbered again) or rejects with a reason, and resolves comments. When every reviewer has
-/// finished it moves to Resolving comments; with nothing left open the author sends it for approval.
+/// <summary>Review and resolve (build step k; suggesting mode, brief 9.4y–9.4af, in ProcedureTrack.cs). While a procedure is
+/// in review its named reviewers only suggest: nothing they do changes the document. They edit a private copy; finishing
+/// turns its differences into suggestions, kept on the procedure with the comment threads. The author accepts (the change
+/// is applied to the document, which is numbered again) or rejects each one (one or many at once, no reason needed) and
+/// can undo either; comments are resolved by the author or their writer. When every reviewer has finished it moves to
+/// Resolving comments; with nothing left open the author sends it for approval.
 /// GET /{id}/review gives the page; POST /{id}/review does one action and answers with the page as it now is.
 /// Every change checks the version it read, so two people acting at once never lose each other's work.</summary>
 public static partial class ProcedureEndpoints
 {
     public record ReviewBody(string? Act, string? Cid, string? Id, string? Step, string? Type, string? Text, string? Why,
-        double? Min, double? Max, bool? Hp, string[]? Roles, string? Other, EdNoteB? Note, EdPicB? Pic);
+        double? Min, double? Max, bool? Hp, string[]? Roles, string? Other, EdNoteB? Note, EdPicB? Pic, string? Kind = null, string[]? Ids = null, TrackItemB[]? Items = null);
 
     private static readonly string[] SugTypes = { "text", "limit", "hp", "roles", "add", "del", "note", "pic" };
     private const int MaxSugs = 600, MaxThreads = 600, MaxReplies = 100;
@@ -44,7 +45,7 @@ public static partial class ProcedureEndpoints
             var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
             var p = await ProcAsync(db, c, id); if (p == null) return Gone();
             http.Response.Headers["Cache-Control"] = "no-store";
-            return Results.Ok(ReviewJson(c, p));
+            return Results.Ok(ReviewJson(c, p, await CopiesAsync(db, p)));
         });
         g.MapPost("/{id}/review", (string ws, string id, ReviewBody req, MongoStore db, AccessService access, HttpContext http) => ReviewActAsync(ws, id, req, db, access, http));
     }
@@ -57,16 +58,20 @@ public static partial class ProcedureEndpoints
         roles = g.Roles, fromRoles = g.FromRoles, other = g.Other.Length > 0 ? g.Other : null, newId = g.NewId.Length > 0 ? g.NewId : null,
         note = g.Note == null ? null : new { k = g.Note.K, t = g.Note.T, span = g.Note.Span },
         pic = g.Pic == null ? null : new { file = FileJson(g.Pic.File), cap = g.Pic.Cap },
+        kind = g.Kind.Length > 0 ? g.Kind : "step", field = g.Field.Length > 0 ? g.Field : null, value = JsonOf(g.Value), prev = g.Type == "add" ? null : JsonOf(g.Prev),
+        label = g.Label.Length > 0 ? g.Label : null, after = g.Type is "add" or "move" ? g.After : null,
+        reps = g.Reps.Select(r => new { by = Person(r.By), at = Utc(r.At), text = r.Text }),
     };
 
-    private static object ReviewJson(Ctx c, Procedure p) => new
+    private static object ReviewJson(Ctx c, Procedure p, List<ProcReviewCopy> copies, int skipped = 0) => new
     {
+        copies = copies.Select(CopyJson), skipped,
         me = Me(c), now = Utc(DateTime.UtcNow), v = p.Version,
         can = new { suggest = CanSuggest(c, p), resolve = CanResolve(c, p), comment = CanComment(c, p), finish = CanSuggest(c, p) },
         proc = new
         {
             id = p.Id, code = p.Code, title = p.Title, type = p.Type, rev = p.Rev, status = p.Status, route = p.Route,
-            statusAt = p.StatusAt == null ? null : Utc(p.StatusAt), reviewDue = p.ReviewDue == null ? null : Utc(p.ReviewDue), reviewDays = p.ReviewDays,
+            statusAt = p.StatusAt == null ? null : Utc(p.StatusAt), reviewDue = p.ReviewDue == null ? null : Utc(p.ReviewDue), reviewDays = p.ReviewDays, reviewNote = p.ReviewNote.Length > 0 ? p.ReviewNote : null,
             author = p.Author == null ? null : Person(p.Author),
             reviewers = p.Reviewers.Select(r => new { name = r.Name, email = r.Email, done = RevDoneBy(p, r.Email) }),
             approvers = p.Approvers.Select(Person),
@@ -75,7 +80,7 @@ public static partial class ProcedureEndpoints
         sugs = p.Sugs.Where(x => x.St != "withdrawn").Select(SugJson),
         threads = p.Threads.Select(t => new
         {
-            id = t.Id, step = t.Step.Length > 0 ? t.Step : null, @ref = t.Ref, by = Person(t.By), at = Utc(t.At), text = t.Text, st = t.St,
+            id = t.Id, step = t.Step.Length > 0 ? t.Step : null, kind = t.Kind.Length > 0 ? t.Kind : t.Step.Length > 0 ? "step" : null, @ref = t.Ref, by = Person(t.By), at = Utc(t.At), text = t.Text, st = t.St,
             doneBy = t.DoneBy == null ? null : Person(t.DoneBy), doneAt = t.DoneAt == null ? null : Utc(t.DoneAt),
             reps = t.Reps.Select(r => new { by = Person(r.By), at = Utc(r.At), text = r.Text }),
         }),
@@ -138,16 +143,25 @@ public static partial class ProcedureEndpoints
             var p = await ProcAsync(db, c, id); if (p == null) return Gone();
             var now = DateTime.UtcNow; string? log = null, logRef = "", logDetail = "";
             var docChanged = false; List<ProcSectionDoc>? secs = null; List<ProcStepDoc>? steps = null; ProcOverviewDoc? ov = null;
+            var skipped = 0; var dropCopy = false;
             if (!InReview(p)) return Conflict(p.Status == "awaiting_approval" ? "It has been sent for approval." : "It isn't in review.");
             var refOf = p.Steps.GroupBy(StepId).ToDictionary(gg => gg.Key, gg => (gg.First().Ref, gg.First().Section));
             var secIdOf = p.Sections.ToDictionary(s => s.Key, SecId);
+            async Task<IResult> Page() => Results.Ok(ReviewJson(c, p, await CopiesAsync(db, p)));
+            // the document after some suggestions are applied (or undone), checked and numbered the editor's way
+            (string? Err, bool Ok) Rebuild(EdDocB d2, Dictionary<string, DryFile> had)
+            {
+                var (berr, s2, st2, o2) = Build(p, d2, had); if (berr != null) return (berr, false);
+                secs = s2; steps = st2; ov = o2; docChanged = true; p.Sections = s2; p.Steps = st2; p.Overview = o2; return (null, true);
+            }
+            Dictionary<string, DryFile> HadWith(IEnumerable<ProcSugDoc> gs) { var h = FilesOf(p); foreach (var g in gs) { foreach (var f in g.Files) h[f.Id] = f; if (g.Pic != null) h[g.Pic.File.Id] = g.Pic.File; } return h; }
 
             switch (act)
             {
                 case "suggest":
                 {
                     if (!CanSuggest(c, p)) return No(RevDoneBy(p, c.Email) ? "You've finished your review." : "Only its reviewers can suggest changes.");
-                    if (cid.Length > 0 && p.Sugs.Any(x => x.Cid == cid && Same(x.By.Email, c.Email))) return Results.Ok(ReviewJson(c, p));
+                    if (cid.Length > 0 && p.Sugs.Any(x => x.Cid == cid && Same(x.By.Email, c.Email))) return await Page();
                     if (p.Sugs.Count >= MaxSugs) return Bad("There are too many suggestions on this procedure.");
                     var type = Clean(req.Type, 10); if (!SugTypes.Contains(type)) return Bad("That isn't a change that can be suggested.");
                     var stepId = Clean(req.Step, 60);
@@ -207,55 +221,102 @@ public static partial class ProcedureEndpoints
                 case "reject":
                 {
                     if (!CanResolve(c, p)) return No($"Only {p.Author?.Name ?? "its author"} can accept or reject suggestions.");
-                    var g = p.Sugs.FirstOrDefault(x => x.Id == req.Id); if (g == null) return Gone("That suggestion isn't here any more.");
-                    if (g.St != "open") return g.St == (act == "accept" ? "accepted" : "rejected") ? Results.Ok(ReviewJson(c, p)) : Conflict(g.St == "withdrawn" ? "The reviewer withdrew it." : "It has already been answered.");
-                    if (act == "reject")
+                    // one (Id) or several at once (Ids: Accept all / Reject all, or everything on a step from one person)
+                    var many = req.Ids is { Length: > 0 };
+                    var wanted = many ? req.Ids!.Select(x => Clean(x, 40)).Distinct().Take(MaxSugs).ToList() : new List<string> { Clean(req.Id, 40) };
+                    var gs = wanted.Select(w => p.Sugs.FirstOrDefault(x => x.Id == w)).ToList();
+                    if (!many)
                     {
-                        var why = Clean(req.Why, MaxReason); if (why.Length == 0) return Bad("Say why you're rejecting it.");
-                        g.St = "rejected"; g.Why = why;
+                        var g1 = gs[0]; if (g1 == null) return Gone("That suggestion isn't here any more.");
+                        if (g1.St != "open") return g1.St == (act == "accept" ? "accepted" : "rejected") ? await Page() : Conflict(g1.St == "withdrawn" ? "The reviewer withdrew it." : "It has already been answered.");
                     }
+                    var todo = gs.Where(g => g is { St: "open" }).Select(g => g!).ToList();
+                    if (todo.Count == 0) return await Page();
+                    if (act == "reject")
+                        foreach (var g in todo) { g.St = "rejected"; g.Why = Clean(req.Why, MaxReason); g.DoneAt = now; g.DoneBy = me; }
                     else
                     {
-                        var (d2, err) = ApplySug(ToEd(p), g); if (d2 == null) return Conflict(err!);
-                        var had = FilesOf(p); if (g.Pic != null) had[g.Pic.File.Id] = g.Pic.File;
-                        var (berr, s2, st2, o2) = Build(p, d2, had); if (berr != null) return Bad(berr);
-                        secs = s2; steps = st2; ov = o2; docChanged = true; g.St = "accepted";
-                        // a deleted step takes its open suggestions with it
-                        if (g.Type == "del")
-                            foreach (var x in p.Sugs.Where(x => x.St == "open" && x.Step == g.Step && x.Type != "add")) { x.St = "rejected"; x.Why = "The step was deleted."; x.DoneAt = now; x.DoneBy = me; }
+                        var had = HadWith(todo); var cur = ToEd(p); var done = new List<ProcSugDoc>();
+                        foreach (var g in todo)
+                        {
+                            var track = g.Type is "text" or "add" or "del" or "move" or "patch" && (g.Type != "add" || g.Value.Length > 0);
+                            if (g.Type is "add" or "del" or "move" or "text" or "patch") g.Prev = FieldJson(cur, g);
+                            var (d2, err) = track ? ApplyTrack(cur, g) : ApplySug(cur, g);
+                            if (d2 == null) { if (!many) return Conflict(err!); skipped++; continue; }
+                            var (berr, ok) = Rebuild(d2, had);
+                            if (!ok) { if (!many) return Bad(berr!); skipped++; continue; }
+                            cur = ToEd(p);
+                            g.Applied = FieldJson(cur, g); g.St = "accepted"; g.DoneAt = now; g.DoneBy = me; done.Add(g);
+                            // a deleted step takes its open suggestions with it
+                            if (g.Type == "del")
+                                foreach (var x in p.Sugs.Where(x => x.St == "open" && x.Step == g.Step && x.Type != "add" && x.Id != g.Id)) { x.St = "rejected"; x.Why = "The step was deleted."; x.DoneAt = now; x.DoneBy = me; }
+                        }
+                        if (done.Count == 0) return Conflict("None of them could be applied: the steps they change have changed or gone.");
+                        todo = done;
                     }
-                    g.DoneAt = now; g.DoneBy = me; log = act; logRef = g.Ref; logDetail = g.Type;
+                    log = act; logRef = todo.Count == 1 ? todo[0].Ref : ""; logDetail = todo.Count == 1 ? todo[0].Type : $"{todo.Count} suggestions";
+                    break;
+                }
+                case "reopen":
+                {
+                    // undo: a suggestion back to open (an accepted one is taken out of the document first), or a resolved comment reopened
+                    if (Clean(req.Id, 40) is var rid && p.Threads.FirstOrDefault(x => x.Id == rid) is { } t)
+                    {
+                        if (!(CanResolve(c, p) || (Same(t.By.Email, c.Email) && CanComment(c, p)))) return No("Only the author or the comment's writer can reopen it.");
+                        if (t.St == "open") return await Page();
+                        t.St = "open"; t.DoneAt = null; t.DoneBy = null; log = "reopen"; logRef = t.Ref;
+                        break;
+                    }
+                    var g = p.Sugs.FirstOrDefault(x => x.Id == rid); if (g == null) return Gone("That suggestion isn't here any more.");
+                    if (!CanResolve(c, p)) return No($"Only {p.Author?.Name ?? "its author"} can undo an answer.");
+                    if (g.St == "open") return await Page();
+                    if (g.St is not ("accepted" or "rejected")) return Conflict("The reviewer withdrew it.");
+                    if (g.St == "accepted")
+                    {
+                        if (g.Type is not ("text" or "add" or "del" or "move" or "patch") || g.Applied.Length == 0) return Conflict("This one can't be undone here. Change it in a new revision.");
+                        var (d2, err) = UndoTrack(ToEd(p), g); if (d2 == null) return Conflict(err!);
+                        var (berr, ok) = Rebuild(d2, HadWith(new[] { g })); if (!ok) return Bad(berr!);
+                        g.Applied = "";
+                    }
+                    g.St = "open"; g.Why = ""; g.DoneAt = null; g.DoneBy = null; log = "reopen"; logRef = g.Ref; logDetail = g.Type;
                     break;
                 }
                 case "comment":
                 {
                     if (!CanComment(c, p)) return No("You can't comment on this procedure.");
-                    if (cid.Length > 0 && p.Threads.Any(x => x.Cid == cid && Same(x.By.Email, c.Email))) return Results.Ok(ReviewJson(c, p));
+                    if (cid.Length > 0 && p.Threads.Any(x => x.Cid == cid && Same(x.By.Email, c.Email))) return await Page();
                     if (p.Threads.Count >= MaxThreads) return Bad("There are too many comments on this procedure.");
                     var text = Clean(req.Text, MaxText); if (text.Length == 0) return Bad("Write the comment.");
-                    var stepId = Clean(req.Step, 60); var r = "";
-                    if (stepId.Length > 0) { if (!refOf.TryGetValue(stepId, out var at)) return Bad("That step isn't in the procedure any more."); r = at.Ref; }
-                    p.Threads.Add(new ProcThreadDoc { Id = "t" + Guid.NewGuid().ToString("N")[..12], Cid = cid, Step = stepId, Ref = r, By = me, At = now, Text = text });
+                    var stepId = Clean(req.Step, 60); var kind = Clean(req.Kind, 6); var r = "";
+                    if (kind == "ov") { stepId = "ov"; r = "Overview"; }
+                    else if (kind == "sec") { if (!secIdOf.ContainsValue(stepId)) return Bad("That section isn't in the procedure any more."); r = p.Sections.First(s => SecId(s) == stepId).Key; }
+                    else if (stepId.Length > 0) { if (!refOf.TryGetValue(stepId, out var at)) return Bad("That step isn't in the procedure any more."); r = at.Ref; kind = "step"; }
+                    else kind = "";
+                    p.Threads.Add(new ProcThreadDoc { Id = "t" + Guid.NewGuid().ToString("N")[..12], Cid = cid, Step = stepId, Kind = kind, Ref = r, By = me, At = now, Text = text });
                     log = "comment"; logRef = r;
                     break;
                 }
                 case "reply":
                 case "resolve":
                 {
-                    var t = p.Threads.FirstOrDefault(x => x.Id == req.Id); if (t == null) return Gone("That comment isn't here any more.");
+                    var rid = Clean(req.Id, 40);
                     if (act == "reply")
                     {
                         if (!CanComment(c, p)) return No("You can't comment on this procedure.");
-                        if (cid.Length > 0 && t.Reps.Any(x => x.Cid == cid && Same(x.By.Email, c.Email))) return Results.Ok(ReviewJson(c, p));
-                        if (t.St != "open") return Conflict("That comment has been resolved.");
-                        if (t.Reps.Count >= MaxReplies) return Bad("There are too many replies on this comment.");
                         var text = Clean(req.Text, MaxText); if (text.Length == 0) return Bad("Write the reply.");
-                        t.Reps.Add(new ProcReplyDoc { Cid = cid, By = me, At = now, Text = text }); log = "reply"; logRef = t.Ref;
+                        // a reply on a comment, or on a suggestion (a thread under it)
+                        List<ProcReplyDoc>? reps = p.Threads.FirstOrDefault(x => x.Id == rid) is { } t0 ? (t0.St != "open" ? null : t0.Reps) : p.Sugs.FirstOrDefault(x => x.Id == rid)?.Reps;
+                        if (reps == null) return p.Threads.Any(x => x.Id == rid) ? Conflict("That comment has been resolved.") : Gone("That comment isn't here any more.");
+                        if (cid.Length > 0 && reps.Any(x => x.Cid == cid && Same(x.By.Email, c.Email))) return await Page();
+                        if (reps.Count >= MaxReplies) return Bad("There are too many replies here.");
+                        reps.Add(new ProcReplyDoc { Cid = cid, By = me, At = now, Text = text }); log = "reply";
+                        logRef = p.Threads.FirstOrDefault(x => x.Id == rid)?.Ref ?? p.Sugs.FirstOrDefault(x => x.Id == rid)?.Ref ?? "";
                     }
                     else
                     {
-                        if (!CanResolve(c, p)) return No($"Only {p.Author?.Name ?? "its author"} can resolve comments.");
-                        if (t.St != "open") return Results.Ok(ReviewJson(c, p));
+                        var t = p.Threads.FirstOrDefault(x => x.Id == rid); if (t == null) return Gone("That comment isn't here any more.");
+                        if (!(CanResolve(c, p) || (Same(t.By.Email, c.Email) && CanComment(c, p)))) return No($"Only {p.Author?.Name ?? "its author"} or the comment's writer can resolve it.");
+                        if (t.St != "open") return await Page();
                         t.St = "resolved"; t.DoneAt = now; t.DoneBy = me; log = "resolve"; logRef = t.Ref;
                     }
                     break;
@@ -263,9 +324,18 @@ public static partial class ProcedureEndpoints
                 case "finish":
                 {
                     if (!IsReviewer(c, p)) return No("Only its reviewers can finish a review.");
-                    if (RevDoneBy(p, c.Email)) return Results.Ok(ReviewJson(c, p));
+                    if (RevDoneBy(p, c.Email)) return await Page();
                     if (p.Status != "in_review") return Conflict("The review has closed.");
-                    p.RevDone.Add(c.Email); log = "finish_review";
+                    // the reviewer's tracked changes become suggestions, each checked against the procedure as it is now
+                    if (req.Items is { Length: > 0 } items)
+                    {
+                        if (p.Sugs.Count + items.Length > MaxSugs) return Bad("There are too many suggestions on this procedure.");
+                        var (made, err) = await SugsFromItems(db, c, p, items, now); if (made == null) return Bad(err!);
+                        foreach (var g in made)
+                            if (g.Sec.Length == 0) g.Sec = g.Kind == "sec" ? g.Step : g.Kind == "step" && refOf.TryGetValue(g.Step, out var at) ? secIdOf.GetValueOrDefault(at.Section, "") : "";
+                        p.Sugs.AddRange(made); logDetail = $"{made.Count} suggestion{(made.Count == 1 ? "" : "s")}";
+                    }
+                    p.RevDone.Add(c.Email); log = "finish_review"; dropCopy = true;
                     break;
                 }
                 case "to_approval":
@@ -298,9 +368,10 @@ public static partial class ProcedureEndpoints
             if (res.MatchedCount == 0) continue; // someone else acted at the same moment: read again and retry
             p.Version = ver + 1; p.OpenItems = OpenOf(p);
             if (docChanged) { p.Sections = secs!; p.Steps = steps!; p.Overview = ov; }
+            if (dropCopy) await db.ProcReviewCopies.DeleteOneAsync(x => x.Id == ProcReviewCopy.Key(p.Id, c.Email));
             if (log != null) await LogAsync(db, c, p, "", log, logRef, cid, logDetail);
-            if (act is "finish" or "to_approval" or "accept" or "reject") await access.AuditAsync(http.User, ws, "proc." + act, $"{p.Id}: {p.Title}");
-            return Results.Ok(ReviewJson(c, p));
+            if (act is "finish" or "to_approval" or "accept" or "reject" or "reopen") await access.AuditAsync(http.User, ws, "proc." + act, $"{p.Id}: {p.Title}");
+            return Results.Ok(ReviewJson(c, p, await CopiesAsync(db, p), skipped));
         }
         return Conflict("Others are working on it right now. Try again.");
     }

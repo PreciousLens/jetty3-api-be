@@ -156,6 +156,8 @@ public class Procedure
     [BsonElement("approvers")] public List<ProcPersonDoc> Approvers { get; set; } = new();
     [BsonElement("reviewDays")] public int ReviewDays { get; set; } = 5;
     [BsonElement("approveDays")] public int ApproveDays { get; set; } = 3;
+    /// <summary>the author's optional note to reviewers, written when sending for review</summary>
+    [BsonElement("reviewNote"), BsonIgnoreIfDefault] public string ReviewNote { get; set; } = "";
     /// <summary>approved import: as written on the signed document</summary>
     [BsonElement("approvedOn"), BsonIgnoreIfDefault] public string ApprovedOn { get; set; } = "";
     [BsonElement("approvedBy")] public List<ProcPersonDoc> ApprovedBy { get; set; } = new();
@@ -183,8 +185,8 @@ public class Procedure
     [BsonElement("threads")] public List<ProcThreadDoc> Threads { get; set; } = new();
 }
 
-/// <summary>A suggested change from a reviewer. Type: text | limit | hp | roles | add | del | note | pic.
-/// State: open | accepted | rejected | withdrawn.</summary>
+/// <summary>A suggested change from a reviewer. Type: text | add | del | move | patch (suggesting mode, brief 9.4y), or the
+/// older one-at-a-time kinds limit | hp | roles | note | pic. State: open | accepted | rejected | withdrawn.</summary>
 public class ProcSugDoc
 {
     [BsonElement("id")] public string Id { get; set; } = "";
@@ -220,14 +222,48 @@ public class ProcSugDoc
     [BsonElement("newId"), BsonIgnoreIfDefault] public string NewId { get; set; } = "";
     [BsonElement("note"), BsonIgnoreIfNull] public ProcNoteDoc? Note { get; set; }
     [BsonElement("pic"), BsonIgnoreIfNull] public ProcPicDoc? Pic { get; set; }
+    /// <summary>what it changes: step (Step = step id), sec (Step = section id) or ov (the overview)</summary>
+    [BsonElement("kind"), BsonIgnoreIfDefault] public string Kind { get; set; } = "";
+    /// <summary>patch: the field it sets (text, info, notes, reading, holdPoint, … title, init, fin, summary, prereq, …)</summary>
+    [BsonElement("field"), BsonIgnoreIfDefault] public string Field { get; set; } = "";
+    /// <summary>the new value as JSON (patch: the field; add: the whole new step; move: {after, sec})</summary>
+    [BsonElement("value"), BsonIgnoreIfDefault] public string Value { get; set; } = "";
+    /// <summary>the value before, as JSON: when suggested (to show the change) and, once accepted, when it was accepted (to undo it)</summary>
+    [BsonElement("prev"), BsonIgnoreIfDefault] public string Prev { get; set; } = "";
+    /// <summary>once accepted: the value it left, as JSON; undo only goes back if nothing has changed it since</summary>
+    [BsonElement("applied"), BsonIgnoreIfDefault] public string Applied { get; set; } = "";
+    /// <summary>how the reviewer's screen described it ("Make it a hold point")</summary>
+    [BsonElement("label"), BsonIgnoreIfDefault] public string Label { get; set; } = "";
+    /// <summary>add and move: the step it goes after ("" = first in Sec)</summary>
+    [BsonElement("after"), BsonIgnoreIfDefault] public string After { get; set; } = "";
+    /// <summary>pictures and documents the reviewer uploaded for it (checked as theirs when suggested)</summary>
+    [BsonElement("files")] public List<DryFile> Files { get; set; } = new();
+    [BsonElement("reps")] public List<ProcReplyDoc> Reps { get; set; } = new();
 }
 
-/// <summary>A comment on a step (Step = step id) or on the whole procedure (Step = ""), with replies.</summary>
+/// <summary>A reviewer's private working copy of the revision in review (suggesting mode, brief 9.4y): the editor's document
+/// as JSON, with steps the reviewer wants deleted marked rvDel. Saved as they edit; turned into suggestions when they finish.</summary>
+public class ProcReviewCopy
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("workspaceId")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("procedureId")] public string ProcedureId { get; set; } = "";
+    [BsonElement("email")] public string Email { get; set; } = "";
+    [BsonElement("name")] public string Name { get; set; } = "";
+    [BsonElement("json")] public string Json { get; set; } = "";
+    [BsonElement("seq")] public long Seq { get; set; }
+    [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
+    public static string Key(string procId, string email) => $"{procId}|{email.ToLowerInvariant()}";
+}
+
+/// <summary>A comment on a step (Step = step id), a section (Kind sec, Step = section id), the overview (Kind ov) or the
+/// whole procedure (Step = ""), with replies.</summary>
 public class ProcThreadDoc
 {
     [BsonElement("id")] public string Id { get; set; } = "";
     [BsonElement("cid"), BsonIgnoreIfDefault] public string Cid { get; set; } = "";
     [BsonElement("step"), BsonIgnoreIfDefault] public string Step { get; set; } = "";
+    [BsonElement("kind"), BsonIgnoreIfDefault] public string Kind { get; set; } = "";
     [BsonElement("ref"), BsonIgnoreIfDefault] public string Ref { get; set; } = "";
     [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
     [BsonElement("at")] public DateTime At { get; set; }

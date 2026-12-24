@@ -17,12 +17,12 @@ public static partial class ProcedureEndpoints
     public record EdFileB(string? Id, string? Name, string? Type, long? Size);
     public record EdPicB(EdFileB? File, string? Cap);
     public record EdStepB(string? Id, string? Text, string[]? Roles, string? Other, string? Info, EdNoteB[]? Notes, EdReadingB? Reading, bool? Photo, bool? Comment,
-        bool? HoldPoint, bool? Verify, string? Starts, string[][]? Table, EdPicB[]? Pics, EdFileB[]? Files, string[]? Links, string? Flag, bool? Pid);
+        bool? HoldPoint, bool? Verify, string? Starts, string[][]? Table, EdPicB[]? Pics, EdFileB[]? Files, string[]? Links, string? Flag, bool? Pid, bool? RvDel = null);
     public record EdSectionB(string? Id, string? Ch, string? Title, string[]? Init, string[]? Fin, EdStepB[]? Steps);
     public record EdOverviewB(string? Summary, string? Purpose, string[]? Prereq, string? Start, string? End, string[]? Haz, string[]? Refs, string? Ppe);
     public record EdDocB(string? OverviewNum, EdOverviewB? Overview, EdSectionB[]? Sections);
     public record SaveBody(int? Version, string? Title, EdDocB? Doc);
-    public record SendBody(string? Cid, int? Version);
+    public record SendBody(string? Cid, int? Version, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? Note);
 
     private static readonly string[] NoteKinds = { "warning", "caution", "note" };
     private static readonly Regex ChRe = new(@"^[A-Za-z0-9]{0,6}$"), IdRe = new(@"^[A-Za-z0-9_.\-]{1,60}$"), SchemeRe = new(@"^[a-z][a-z0-9+.\-]*:", RegexOptions.IgnoreCase);
@@ -73,7 +73,7 @@ public static partial class ProcedureEndpoints
             {
                 id = p.Id, code = p.Code, title = p.Title, type = p.Type, rev = p.Rev, status = p.Status, route = p.Route,
                 author = p.Author == null ? null : Person(p.Author), reviewers = p.Reviewers.Select(Person), approvers = p.Approvers.Select(Person),
-                reviewDays = p.ReviewDays, version = p.Version, editedAt = p.EditedAt == null ? null : Utc(p.EditedAt),
+                reviewDays = p.ReviewDays, approveDays = p.ApproveDays, version = p.Version, editedAt = p.EditedAt == null ? null : Utc(p.EditedAt),
                 sourceFile = src == null ? null : FileJson(src),
             },
             doc = DocJson(p),
@@ -262,14 +262,24 @@ public static partial class ProcedureEndpoints
         if (o.End.Length == 0) miss.Add("End Condition");
         if (o.Hazards.Count == 0) miss.Add("Hazards and Controls");
         if (miss.Count > 0) return Bad($"Fill in {string.Join(", ", miss)} first.");
-        if (p.Reviewers.Count == 0) return Bad("Add a reviewer first.");
+        // reviewers, approvers and times are chosen in the Send for Review window (brief 9.4t); without them, those already on the draft
+        var rv = p.Reviewers; var ap = p.Approvers;
+        if (req.Reviewers != null || req.Approvers != null)
+        {
+            var (perr, r2, a2) = CheckPeople(await MembersAsync(db, ws), req.Reviewers, req.Approvers, p.Author?.Email ?? "", need: true);
+            if (perr != null) return Bad(perr);
+            rv = r2; ap = a2;
+        }
+        if (rv.Count == 0 || ap.Count == 0) return Bad("Add at least one reviewer and one approver.");
+        var rd = Math.Clamp(req.ReviewDays ?? p.ReviewDays, 1, 60); var ad = Math.Clamp(req.ApproveDays ?? p.ApproveDays, 1, 60);
         var now = DateTime.UtcNow;
         var res = await db.Procedures.UpdateOneAsync(SameDraft(p.Id, p.Version), Builders<Procedure>.Update
-            .Set(x => x.Status, "in_review").Set(x => x.StatusAt, now).Set(x => x.Reviewer, p.Reviewers[0]).Set(x => x.SendCid, cid)
-            .Set(x => x.ReviewDue, AddWorkDays(now, Math.Max(1, p.ReviewDays))).Set(x => x.RevDone, new List<string>()).Set(x => x.OpenItems, 0)
+            .Set(x => x.Status, "in_review").Set(x => x.StatusAt, now).Set(x => x.Reviewer, rv[0]).Set(x => x.SendCid, cid)
+            .Set(x => x.Reviewers, rv).Set(x => x.Approvers, ap).Set(x => x.ReviewDays, rd).Set(x => x.ApproveDays, ad).Set(x => x.ReviewNote, Clean(req.Note, 2000))
+            .Set(x => x.ReviewDue, AddWorkDays(now, rd)).Set(x => x.RevDone, new List<string>()).Set(x => x.OpenItems, 0)
             .Set(x => x.Version, p.Version + 1));
         if (res.MatchedCount == 0) return Conflict("The draft changed since you previewed it. Preview it again, then send it.");
-        await LogAsync(db, c, p, "", "send", cid: cid, detail: string.Join(", ", p.Reviewers.Select(r => r.Name)));
+        await LogAsync(db, c, p, "", "send", cid: cid, detail: string.Join(", ", rv.Select(r => r.Name)));
         await access.AuditAsync(http.User, ws, "proc.send", $"{p.Id}: {p.Title}");
         return Results.Ok(new { status = "in_review" });
     }

@@ -411,7 +411,7 @@ public static partial class ProcedureEndpoints
         });
 
         g.MapPost("", (string ws, NewBody req, MongoStore db, AccessService access, HttpContext http) => CreateAsync(ws, req, db, access, http));
-        MapEditor(g); MapReview(g); // the draft editor: GET /{id}/edit, PUT /{id}/content, POST /{id}/send (ProcedureEditor.cs)
+        MapEditor(g); MapReview(g); MapTrack(g); // the draft editor: GET /{id}/edit, PUT /{id}/content, POST /{id}/send (ProcedureEditor.cs)
 
         g.MapGet("/{id}", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
         {
@@ -904,6 +904,24 @@ public static partial class ProcedureEndpoints
     private static List<string> Lines(IEnumerable<string>? xs, int max, int len) =>
         (xs ?? Array.Empty<string>()).Select(x => Clean(x, len)).Where(x => x.Length > 0).Take(max).ToList();
 
+    /// <summary>Reviewers and approvers by email, checked: members of the workspace who may review / approve, never the
+    /// originator, and nobody in both lists (four eyes). need: at least one of each.</summary>
+    private static (string? Err, List<ProcPersonDoc> Rv, List<ProcPersonDoc> Ap) CheckPeople(List<Member> members, string[]? reviewers, string[]? approvers, string origEmail, bool need)
+    {
+        Member? Who(string e) => members.FirstOrDefault(m => Same(m.Email, e));
+        List<Member?> Pick(string[]? xs) => (xs ?? Array.Empty<string>()).Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Take(10).Select(Who).ToList();
+        var rv = Pick(reviewers); var ap = Pick(approvers);
+        var none = (List<ProcPersonDoc>)new();
+        if (need && (rv.Count == 0 || ap.Count == 0)) return ("Add at least one reviewer and one approver.", none, none);
+        if (rv.Any(x => x == null) || ap.Any(x => x == null)) return ("Reviewers and approvers must be members of this workspace.", none, none);
+        if (rv.FirstOrDefault(x => !x!.Review) is { } nr) return ($"{nr.Name} can't review procedures.", none, none);
+        if (ap.FirstOrDefault(x => !x!.Approve) is { } na) return ($"{na.Name} can't approve procedures.", none, none);
+        if (rv.Concat(ap).Any(x => Same(x!.Email, origEmail))) return ("The originator can't also review or approve it.", none, none);
+        if (rv.Any(x => ap.Any(a => Same(a!.Email, x!.Email)))) return ("One person can't both review and approve it.", none, none);
+        ProcPersonDoc Doc(Member m) => new() { Name = m.Name, Email = m.Email, Pos = m.Pos };
+        return (null, rv.Select(x => Doc(x!)).ToList(), ap.Select(x => Doc(x!)).ToList());
+    }
+
     /// <summary>The draft as the wizard sends it, checked again here: permission, type, people (four eyes; the originator never
     /// reviews or approves), and an import's sections and steps. Answers with the new procedure's id.</summary>
     private static async Task<IResult> CreateAsync(string ws, NewBody req, MongoStore db, AccessService access, HttpContext http)
@@ -942,15 +960,10 @@ public static partial class ProcedureEndpoints
         else
         {
             p.Rev = "0.1";
-            var rv = (req.Reviewers ?? Array.Empty<string>()).Where(x => x != null).Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Take(10).Select(Who).ToList();
-            var ap = (req.Approvers ?? Array.Empty<string>()).Where(x => x != null).Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Take(10).Select(Who).ToList();
-            if (rv.Count == 0 || ap.Count == 0) return Bad("Add at least one reviewer and one approver.");
-            if (rv.Any(x => x == null) || ap.Any(x => x == null)) return Bad("Reviewers and approvers must be members of this workspace.");
-            if (rv.FirstOrDefault(x => !x!.Review) is { } nr) return Bad($"{nr.Name} can't review procedures.");
-            if (ap.FirstOrDefault(x => !x!.Approve) is { } na) return Bad($"{na.Name} can't approve procedures.");
-            if (rv.Concat(ap).Any(x => Same(x!.Email, orig.Email))) return Bad("The originator can't also review or approve it.");
-            if (rv.Any(x => ap.Any(a => Same(a!.Email, x!.Email)))) return Bad("One person can't both review and approve it.");
-            p.Reviewers = rv.Select(x => Doc(x!)).ToList(); p.Approvers = ap.Select(x => Doc(x!)).ToList();
+            // reviewers and approvers are chosen when it is sent for review (brief 9.4t); an older client may still name them here
+            var (perr, rv, ap) = CheckPeople(members, req.Reviewers, req.Approvers, orig.Email, need: false);
+            if (perr != null) return Bad(perr);
+            p.Reviewers = rv; p.Approvers = ap;
             p.ReviewDays = Math.Clamp(req.ReviewDays ?? 5, 1, 60); p.ApproveDays = Math.Clamp(req.ApproveDays ?? 3, 1, 60);
         }
 

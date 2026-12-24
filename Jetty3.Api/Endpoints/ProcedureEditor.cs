@@ -76,6 +76,7 @@ public static partial class ProcedureEndpoints
                 reviewDays = p.ReviewDays, approveDays = p.ApproveDays, version = p.Version, editedAt = p.EditedAt == null ? null : Utc(p.EditedAt),
                 sourceFile = src == null ? null : FileJson(src),
             },
+            gates = p.Route == "approved" ? GatesJson(c, p) : null,
             doc = DocJson(p),
         };
     }
@@ -215,7 +216,9 @@ public static partial class ProcedureEndpoints
                     // the run view still shows Caution: the warnings and cautions, one per line
                     Caution = string.Join("\n", notes.Where(z => z.K != "note" && z.T.Length > 0).Select(z => z.T)),
                     Reading = rd, Photo = x.Photo == true, Note = x.Comment == true, HoldPoint = x.HoldPoint == true,
-                    Verify = was?.Verify ?? false, Pid = was?.Pid ?? false, Flag = was?.Flag ?? "", Table = table,
+                    Verify = was?.Verify ?? false, Pid = was?.Pid ?? false, Table = table,
+                    // an import flag can be cleared (Mark as Checked, brief 9.3) but never added or changed from the editor
+                    Flag = was != null && was.Flag.Length > 0 && !string.IsNullOrEmpty(x.Flag) ? was.Flag : "",
                     Pics = (x.Pics ?? Array.Empty<EdPicB>()).Where(z => z != null).Select(z => (F: FileOf(z.File?.Id), Cap: Clean(z.Cap, 500))).Where(z => z.F != null).Take(MaxPics)
                         .Select(z => new ProcPicDoc { File = z.F!, Cap = z.Cap }).ToList(),
                     Files = (x.Files ?? Array.Empty<EdFileB>()).Select(z => FileOf(z?.Id)).Where(z => z != null).Take(MaxStepFiles).Select(z => z!).ToList(),

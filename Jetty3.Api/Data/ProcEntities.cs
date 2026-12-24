@@ -189,6 +189,30 @@ public class Procedure
     [BsonElement("approveDue"), BsonIgnoreIfNull] public DateTime? ApproveDue { get; set; }
     /// <summary>approvers who have approved this version (cleared when it is sent back)</summary>
     [BsonElement("approvals")] public List<ProcApprovalDoc> Approvals { get; set; } = new();
+
+    // ---- approved import: check gates ----
+    /// <summary>the importer's own check and each other checker's (set when it is published, cleared if a problem is raised)</summary>
+    [BsonElement("gates")] public List<ProcGateDoc> Gates { get; set; } = new();
+    /// <summary>the last problem a checker raised, shown to the importer until it is published again</summary>
+    [BsonElement("problem"), BsonIgnoreIfNull] public ProcProblemDoc? Problem { get; set; }
+}
+
+/// <summary>One check gate of an approved import. Kind: importer | person. State: pending | confirmed.</summary>
+public class ProcGateDoc
+{
+    [BsonElement("kind")] public string Kind { get; set; } = "person";
+    [BsonElement("name")] public string Name { get; set; } = "";
+    [BsonElement("email")] public string Email { get; set; } = "";
+    [BsonElement("state")] public string State { get; set; } = "pending";
+    [BsonElement("at"), BsonIgnoreIfNull] public DateTime? At { get; set; }
+}
+
+public class ProcProblemDoc
+{
+    [BsonElement("name")] public string Name { get; set; } = "";
+    [BsonElement("email")] public string Email { get; set; } = "";
+    [BsonElement("text")] public string Text { get; set; } = "";
+    [BsonElement("at")] public DateTime At { get; set; }
 }
 
 public class ProcApprovalDoc

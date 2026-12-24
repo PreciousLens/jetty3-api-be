@@ -62,18 +62,7 @@ public static partial class ProcedureEndpoints
             var res = await db.Procedures.UpdateOneAsync(filter, up);
             if (res.MatchedCount == 0) continue; // someone else acted at the same moment: read again and retry
             p.Version = ver + 1;
-            // live now: an older approved procedure with the same number is superseded by it
-            if (p.Status == "approved" && p.Code.Length > 0)
-            {
-                var old = await db.Procedures.Find(x => x.WorkspaceId == p.WorkspaceId && x.Code == p.Code && x.Id != p.Id && x.Status == "approved" && !x.Deleted).ToListAsync();
-                foreach (var o in old)
-                    await db.Procedures.UpdateOneAsync(x => x.Id == o.Id && x.Status == "approved", Builders<Procedure>.Update.Set(x => x.Status, "superseded").Set(x => x.StatusAt, now));
-                if (old.Count > 0)
-                {
-                    p.PrevRev = old.OrderByDescending(o => o.StatusAt).First().Rev;
-                    await db.Procedures.UpdateOneAsync(x => x.Id == p.Id, Builders<Procedure>.Update.Set(x => x.PrevRev, p.PrevRev));
-                }
-            }
+            await SupersedeOlderAsync(db, p, now);
             await LogAsync(db, c, p, "", act == "approve" ? (p.Status == "approved" ? "approved" : "approve") : "send_back", "", Clean(req.Cid, 100), detail);
             await access.AuditAsync(http.User, ws, "proc." + act, $"{p.Id}: {p.Title}");
             return Results.Ok(ReviewJson(c, p, new()));

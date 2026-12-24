@@ -172,6 +172,79 @@ public class Procedure
     [BsonElement("version")] public int Version { get; set; }
     /// <summary>client ids of Send for Review requests, so a repeated request isn't sent twice</summary>
     [BsonElement("sendCid"), BsonIgnoreIfDefault] public string SendCid { get; set; } = "";
+
+    // ---- review and resolve ----
+    /// <summary>when the review should be finished (set when it is sent for review)</summary>
+    [BsonElement("reviewDue"), BsonIgnoreIfNull] public DateTime? ReviewDue { get; set; }
+    /// <summary>emails of the reviewers who have finished their review</summary>
+    [BsonElement("revDone")] public List<string> RevDone { get; set; } = new();
+    /// <summary>reviewers' suggested changes; nothing changes the document until the author accepts one</summary>
+    [BsonElement("sugs")] public List<ProcSugDoc> Sugs { get; set; } = new();
+    [BsonElement("threads")] public List<ProcThreadDoc> Threads { get; set; } = new();
+}
+
+/// <summary>A suggested change from a reviewer. Type: text | limit | hp | roles | add | del | note | pic.
+/// State: open | accepted | rejected | withdrawn.</summary>
+public class ProcSugDoc
+{
+    [BsonElement("id")] public string Id { get; set; } = "";
+    [BsonElement("cid"), BsonIgnoreIfDefault] public string Cid { get; set; } = "";
+    [BsonElement("type")] public string Type { get; set; } = "";
+    /// <summary>the step it changes (for "add": the step the new one goes after)</summary>
+    [BsonElement("step")] public string Step { get; set; } = "";
+    /// <summary>the section the step was in, so an added step still has a place if the step before it goes</summary>
+    [BsonElement("sec"), BsonIgnoreIfDefault] public string Sec { get; set; } = "";
+    /// <summary>the step's number when it was suggested</summary>
+    [BsonElement("ref"), BsonIgnoreIfDefault] public string Ref { get; set; } = "";
+    [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
+    [BsonElement("at")] public DateTime At { get; set; }
+    [BsonElement("st")] public string St { get; set; } = "open";
+    [BsonElement("why"), BsonIgnoreIfDefault] public string Why { get; set; } = "";
+    [BsonElement("doneBy"), BsonIgnoreIfNull] public ProcPersonDoc? DoneBy { get; set; }
+    [BsonElement("doneAt"), BsonIgnoreIfNull] public DateTime? DoneAt { get; set; }
+    /// <summary>text: the wording before and after; add: the new step's wording (To)</summary>
+    [BsonElement("from"), BsonIgnoreIfDefault] public string From { get; set; } = "";
+    [BsonElement("to"), BsonIgnoreIfDefault] public string To { get; set; } = "";
+    /// <summary>limit: the limits before and after (null = not set)</summary>
+    [BsonElement("fromMin"), BsonIgnoreIfNull] public double? FromMin { get; set; }
+    [BsonElement("fromMax"), BsonIgnoreIfNull] public double? FromMax { get; set; }
+    [BsonElement("min"), BsonIgnoreIfNull] public double? Min { get; set; }
+    [BsonElement("max"), BsonIgnoreIfNull] public double? Max { get; set; }
+    /// <summary>hp: make it a hold point (true) or stop it being one (false)</summary>
+    [BsonElement("hp"), BsonIgnoreIfNull] public bool? Hp { get; set; }
+    /// <summary>roles and add: the action parties (and the name for Others)</summary>
+    [BsonElement("roles"), BsonIgnoreIfNull] public List<string>? Roles { get; set; }
+    [BsonElement("fromRoles"), BsonIgnoreIfNull] public List<string>? FromRoles { get; set; }
+    [BsonElement("other"), BsonIgnoreIfDefault] public string Other { get; set; } = "";
+    /// <summary>add: the id the new step gets</summary>
+    [BsonElement("newId"), BsonIgnoreIfDefault] public string NewId { get; set; } = "";
+    [BsonElement("note"), BsonIgnoreIfNull] public ProcNoteDoc? Note { get; set; }
+    [BsonElement("pic"), BsonIgnoreIfNull] public ProcPicDoc? Pic { get; set; }
+}
+
+/// <summary>A comment on a step (Step = step id) or on the whole procedure (Step = ""), with replies.</summary>
+public class ProcThreadDoc
+{
+    [BsonElement("id")] public string Id { get; set; } = "";
+    [BsonElement("cid"), BsonIgnoreIfDefault] public string Cid { get; set; } = "";
+    [BsonElement("step"), BsonIgnoreIfDefault] public string Step { get; set; } = "";
+    [BsonElement("ref"), BsonIgnoreIfDefault] public string Ref { get; set; } = "";
+    [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
+    [BsonElement("at")] public DateTime At { get; set; }
+    [BsonElement("text")] public string Text { get; set; } = "";
+    [BsonElement("reps")] public List<ProcReplyDoc> Reps { get; set; } = new();
+    /// <summary>open | resolved</summary>
+    [BsonElement("st")] public string St { get; set; } = "open";
+    [BsonElement("doneBy"), BsonIgnoreIfNull] public ProcPersonDoc? DoneBy { get; set; }
+    [BsonElement("doneAt"), BsonIgnoreIfNull] public DateTime? DoneAt { get; set; }
+}
+
+public class ProcReplyDoc
+{
+    [BsonElement("cid"), BsonIgnoreIfDefault] public string Cid { get; set; } = "";
+    [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
+    [BsonElement("at")] public DateTime At { get; set; }
+    [BsonElement("text")] public string Text { get; set; } = "";
 }
 
 public class ProcHoldDoc

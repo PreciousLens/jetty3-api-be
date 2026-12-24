@@ -66,8 +66,6 @@ public static partial class ProcedureEndpoints
         DryFile? src = null;
         if (p.SourceFile.Length > 0)
             src = await db.Files.Find(x => x.Id == p.SourceFile).Project(x => new DryFile { Id = x.Id, Name = x.FileName, Type = x.ContentType, Size = x.Size }).FirstOrDefaultAsync();
-        var idOfRef = p.Steps.GroupBy(s => s.Ref).ToDictionary(g => g.Key, g => StepId(g.First()));
-        var o = p.Overview ?? new ProcOverviewDoc();
         return new
         {
             me = Me(c), now = Utc(DateTime.UtcNow), canEdit = CanEdit(c, p),
@@ -78,7 +76,16 @@ public static partial class ProcedureEndpoints
                 reviewDays = p.ReviewDays, version = p.Version, editedAt = p.EditedAt == null ? null : Utc(p.EditedAt),
                 sourceFile = src == null ? null : FileJson(src),
             },
-            doc = new
+            doc = DocJson(p),
+        };
+    }
+
+    /// <summary>the document in the editor's shape (the editor, preview and review pages all read this)</summary>
+    private static object DocJson(Procedure p)
+    {
+        var idOfRef = p.Steps.GroupBy(s => s.Ref).ToDictionary(g => g.Key, g => StepId(g.First()));
+        var o = p.Overview ?? new ProcOverviewDoc();
+        return new
             {
                 overviewNum = p.OverviewNum.Length > 0 ? p.OverviewNum : "1–3",
                 overview = new
@@ -102,9 +109,29 @@ public static partial class ProcedureEndpoints
                         flag = x.Flag.Length > 0 ? x.Flag : null, pid = x.Pid,
                     }),
                 }),
-            },
-        };
+            };
     }
+
+    /// <summary>the stored document as the editor would send it back (review: suggestions are applied to this)</summary>
+    private static EdDocB ToEd(Procedure p)
+    {
+        var idOfRef = p.Steps.GroupBy(s => s.Ref).ToDictionary(g => g.Key, g => StepId(g.First()));
+        var o = p.Overview ?? new ProcOverviewDoc();
+        static EdFileB F(DryFile f) => new(f.Id, f.Name, f.Type, f.Size);
+        return new EdDocB(p.OverviewNum,
+            new EdOverviewB(o.Summary, string.Join("\n\n", o.Purpose), o.Prerequisites.ToArray(), o.Start, o.End, o.Hazards.Select(HazLine).ToArray(), o.References.Select(RefLine).ToArray(), o.Ppe),
+            p.Sections.Select(s => new EdSectionB(SecId(s), s.Ch ?? ChOf(s.Key), s.Title, (s.Init ?? new()).ToArray(), (s.Fin ?? new()).ToArray(),
+                p.Steps.Where(x => x.Section == s.Key).Select(x => new EdStepB(StepId(x), x.Text, (x.Roles is { Count: > 0 } rl ? rl : new List<string> { x.Role }).ToArray(), x.Other, x.Info,
+                    (x.Notes ?? (x.Caution.Length > 0 ? new List<ProcNoteDoc> { new() { K = "caution", T = x.Caution } } : new())).Select(n => new EdNoteB(n.K, n.T, n.Span)).ToArray(),
+                    x.Reading == null ? null : new EdReadingB(x.Reading.Label, x.Reading.Unit, x.Reading.NoMin ? null : x.Reading.Min, x.Reading.NoMax ? null : x.Reading.Max),
+                    x.Photo, x.Note, x.HoldPoint, x.Verify, x.Free ? "none" : x.After.Length > 0 && idOfRef.TryGetValue(x.After, out var a) ? a : "prev",
+                    x.Table?.Select(r => r.ToArray()).ToArray(), (x.Pics ?? new()).Select(pc => new EdPicB(F(pc.File), pc.Cap)).ToArray(),
+                    (x.Files ?? new()).Select(F).ToArray(), (x.Links ?? new()).ToArray(), x.Flag, x.Pid)).ToArray())).ToArray());
+    }
+
+    /// <summary>the files a draft already has, by id</summary>
+    private static Dictionary<string, DryFile> FilesOf(Procedure p) =>
+        p.Steps.SelectMany(s => (s.Pics ?? new()).Select(x => x.File).Concat(s.Files ?? new())).GroupBy(f => f.Id).ToDictionary(g => g.Key, g => g.First());
 
     private static async Task<IResult> SaveAsync(string ws, string id, SaveBody req, MongoStore db, AccessService access, HttpContext http)
     {
@@ -119,7 +146,7 @@ public static partial class ProcedureEndpoints
         if (d.Sections.Length == 0) return Bad("A procedure needs at least one section.");
 
         // pictures and documents: ones the draft already had, or ones the caller uploaded (name and size from storage, never the client)
-        var had = p.Steps.SelectMany(s => (s.Pics ?? new()).Select(x => x.File).Concat(s.Files ?? new())).GroupBy(f => f.Id).ToDictionary(g => g.Key, g => g.First());
+        var had = FilesOf(p);
         var want = d.Sections.SelectMany(s => s?.Steps ?? Array.Empty<EdStepB>()).Where(x => x != null)
             .SelectMany(x => (x.Pics ?? Array.Empty<EdPicB>()).Select(pc => pc?.File?.Id).Concat((x.Files ?? Array.Empty<EdFileB>()).Select(f => f?.Id)))
             .Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => f!).Distinct().Where(f => !had.ContainsKey(f)).ToList();
@@ -127,6 +154,24 @@ public static partial class ProcedureEndpoints
         var fresh = want.Count == 0 ? new() : await db.Files.Find(x => want.Contains(x.Id) && x.UploadedBy == c.Email)
             .Project(x => new DryFile { Id = x.Id, Name = x.FileName, Type = x.ContentType, Size = x.Size }).ToListAsync();
         foreach (var f in fresh) had[f.Id] = f;
+        var (err, secs, steps, ov) = Build(p, d, had);
+        if (err != null) return Bad(err);
+        var title = Clean(req.Title, 200); if (title.Length == 0) title = p.Title;
+        var on = Clean(d.OverviewNum, 12); if (on.Length == 0) on = p.OverviewNum;
+        var now = DateTime.UtcNow;
+        var res = await db.Procedures.UpdateOneAsync(SameDraft(p.Id, ver), Builders<Procedure>.Update
+            .Set(x => x.Title, title).Set(x => x.OverviewNum, on).Set(x => x.Overview, ov).Set(x => x.Sections, secs).Set(x => x.Steps, steps)
+            .Set(x => x.EditedAt, now).Set(x => x.Version, ver + 1));
+        if (res.MatchedCount == 0) return Conflict("Someone else saved this draft while you were editing. Reload to see their changes.");
+        return Results.Ok(new { version = ver + 1, editedAt = Utc(now) });
+    }
+
+    /// <summary>checks and numbers a document from the editor (or the stored one with a suggestion applied): sections,
+    /// steps and overview ready to store. had: the files it may use.</summary>
+    private static (string? Err, List<ProcSectionDoc> Secs, List<ProcStepDoc> Steps, ProcOverviewDoc Ov) Build(Procedure p, EdDocB d, Dictionary<string, DryFile> had)
+    {
+        (string?, List<ProcSectionDoc>, List<ProcStepDoc>, ProcOverviewDoc) Fail(string m) => (m, new(), new(), new());
+        if (d.Sections == null || d.Sections.Length == 0) return Fail("A procedure needs at least one section.");
         DryFile? FileOf(string? fid) => fid != null && had.TryGetValue(fid, out var f) ? f : null;
 
         var old = p.Steps.GroupBy(StepId).ToDictionary(g => g.Key, g => g.First());
@@ -138,21 +183,21 @@ public static partial class ProcedureEndpoints
         var refOf = new Dictionary<string, string>(); var per = new Dictionary<string, int>();
         foreach (var s in d.Sections)
         {
-            if (s == null) return Bad("The draft couldn't be read.");
+            if (s == null) return Fail("The draft couldn't be read.");
             var ch = Clean(s.Ch, 6); if (!ChRe.IsMatch(ch)) ch = "4";
             var k = per.GetValueOrDefault(ch) + 1; per[ch] = k; var key = ch.Length > 0 ? $"{ch}.{k}" : k.ToString(System.Globalization.CultureInfo.InvariantCulture);
             secs.Add(new ProcSectionDoc { Id = Uid(s.Id, "s"), Ch = ch, Key = key, Title = Clean(s.Title, 200), Init = Ls(s.Init, 1000), Fin = Ls(s.Fin, 1000) });
             var n = 0;
             foreach (var x in s.Steps ?? Array.Empty<EdStepB>())
             {
-                if (x == null) return Bad("The draft couldn't be read.");
+                if (x == null) return Fail("The draft couldn't be read.");
                 var r = $"{key}.{++n}"; var sid = Uid(x.Id, "e"); old.TryGetValue(sid, out var was);
                 var roles = StepRoles.Where(z => (x.Roles ?? Array.Empty<string>()).Contains(z)).ToList(); if (roles.Count == 0) roles.Add("field");
                 ProcReadingDoc? rd = null;
                 if (x.Reading is { } nr)
                 {
                     double? lo = nr.Min is { } a && double.IsFinite(a) ? a : null, hi = nr.Max is { } b && double.IsFinite(b) ? b : null;
-                    if (lo > hi) return Bad($"Step {r}: the lowest limit is above the highest.");
+                    if (lo > hi) return Fail($"Step {r}: the lowest limit is above the highest.");
                     rd = new ProcReadingDoc { Label = Clean(nr.Label, 80), Unit = Clean(nr.Unit, 20), Min = lo ?? 0, Max = hi ?? 0, NoMin = lo == null, NoMax = hi == null };
                 }
                 var notes = (x.Notes ?? Array.Empty<EdNoteB>()).Where(z => z != null).Take(MaxNotes)
@@ -192,14 +237,7 @@ public static partial class ProcedureEndpoints
             Hazards = Ls(ob.Haz, 2000).Select(h => haz.TryGetValue(h, out var e) ? e : new ProcHazardDoc { Text = h }).ToList(),
             References = Ls(ob.Refs, 500).Select(h => refs.TryGetValue(h, out var e) ? e : new ProcReferenceDoc { Text = h }).ToList(),
         };
-        var title = Clean(req.Title, 200); if (title.Length == 0) title = p.Title;
-        var on = Clean(d.OverviewNum, 12); if (on.Length == 0) on = p.OverviewNum;
-        var now = DateTime.UtcNow;
-        var res = await db.Procedures.UpdateOneAsync(SameDraft(p.Id, ver), Builders<Procedure>.Update
-            .Set(x => x.Title, title).Set(x => x.OverviewNum, on).Set(x => x.Overview, ov).Set(x => x.Sections, secs).Set(x => x.Steps, steps)
-            .Set(x => x.EditedAt, now).Set(x => x.Version, ver + 1));
-        if (res.MatchedCount == 0) return Conflict("Someone else saved this draft while you were editing. Reload to see their changes.");
-        return Results.Ok(new { version = ver + 1, editedAt = Utc(now) });
+        return (null, secs, steps, ov);
     }
 
     private static async Task<IResult> SendAsync(string ws, string id, SendBody req, MongoStore db, AccessService access, HttpContext http)
@@ -227,7 +265,9 @@ public static partial class ProcedureEndpoints
         if (p.Reviewers.Count == 0) return Bad("Add a reviewer first.");
         var now = DateTime.UtcNow;
         var res = await db.Procedures.UpdateOneAsync(SameDraft(p.Id, p.Version), Builders<Procedure>.Update
-            .Set(x => x.Status, "in_review").Set(x => x.StatusAt, now).Set(x => x.Reviewer, p.Reviewers[0]).Set(x => x.SendCid, cid));
+            .Set(x => x.Status, "in_review").Set(x => x.StatusAt, now).Set(x => x.Reviewer, p.Reviewers[0]).Set(x => x.SendCid, cid)
+            .Set(x => x.ReviewDue, AddWorkDays(now, Math.Max(1, p.ReviewDays))).Set(x => x.RevDone, new List<string>()).Set(x => x.OpenItems, 0)
+            .Set(x => x.Version, p.Version + 1));
         if (res.MatchedCount == 0) return Conflict("The draft changed since you previewed it. Preview it again, then send it.");
         await LogAsync(db, c, p, "", "send", cid: cid, detail: string.Join(", ", p.Reviewers.Select(r => r.Name)));
         await access.AuditAsync(http.User, ws, "proc.send", $"{p.Id}: {p.Title}");

@@ -215,6 +215,28 @@ public class ProcFieldDoneDoc
     [BsonElement("state")] public string State { get; set; } = "";
 }
 
+/// <summary>Company procedure rules for the checker (screen 59), one per workspace (Id = workspace id). A rule not listed
+/// is on, at its default importance; an empty word list means the default list.</summary>
+public class ProcCheckRules
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("on")] public Dictionary<string, bool> On { get; set; } = new();
+    [BsonElement("level")] public Dictionary<string, string> Level { get; set; } = new();
+    [BsonElement("verbs")] public List<string> Verbs { get; set; } = new();
+    [BsonElement("vague")] public List<string> Vague { get; set; } = new();
+    [BsonElement("maxWords")] public int MaxWords { get; set; } = 20;
+    /// <summary>every change: who, when and what changed</summary>
+    [BsonElement("log")] public List<ProcRulesLogDoc> Log { get; set; } = new();
+}
+
+public class ProcRulesLogDoc
+{
+    [BsonElement("name")] public string Name { get; set; } = "";
+    [BsonElement("email")] public string Email { get; set; } = "";
+    [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
+    [BsonElement("what")] public string What { get; set; } = "";
+}
+
 /// <summary>A reusable step (brief 9.4 "Saved steps"): offered in the editor as a match for a new step's wording.
 /// Procedures that use it point to it from the step (ProcStepDoc.Saved); how many do is counted, not stored.</summary>
 public class ProcSavedStep

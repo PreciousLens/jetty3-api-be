@@ -38,6 +38,11 @@ public static class ProcedureEndpoints
         string? Rev, string? ApprovedOn, string[]? ApprovedBy, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? File, NewContent? Content);
     private const int MaxSteps = 2000, MaxSections = 200;
     private static readonly string[] TypeNames = { "Start-up", "Commissioning", "Normal operating", "Checklist", "Maintenance", "Emergency response" };
+    /// <summary>types that run once: running one again needs a reason (the others keep a history of runs)</summary>
+    private static readonly string[] OnceTypes = { "Start-up", "Commissioning" };
+    public record CrewBody(string? Lead, string? Panel, string? Field);
+    public record StartBody(string? Cid, CrewBody? Crew, string? Reason);
+    public record RunBody(string? Cid, string? RunId, string? Reason, string? Note);
 
     /// <summary>The caller: role in the workspace, the procedure permissions it has, and how the caller is named.</summary>
     private sealed record Ctx(string Role, string Ws, string Email, string Name, HashSet<string> Perms, List<string> StepRoles)
@@ -73,6 +78,8 @@ public static class ProcedureEndpoints
             await db.ProcPeople.Indexes.CreateOneAsync(new CreateIndexModel<ProcPersonTag>(Builders<ProcPersonTag>.IndexKeys.Ascending(x => x.WorkspaceId)));
             await db.Procedures.Indexes.CreateOneAsync(new CreateIndexModel<Procedure>(Builders<Procedure>.IndexKeys.Ascending(x => x.WorkspaceId).Ascending(x => x.CreatedBy).Ascending(x => x.Cid),
                 new CreateIndexOptions<Procedure> { Unique = true, PartialFilterExpression = Builders<Procedure>.Filter.Exists(x => x.Cid) }));
+            await db.ProcRuns.Indexes.CreateOneAsync(new CreateIndexModel<ProcRun>(Builders<ProcRun>.IndexKeys.Ascending(x => x.Live),
+                new CreateIndexOptions<ProcRun> { Unique = true, PartialFilterExpression = Builders<ProcRun>.Filter.Exists(x => x.Live) }));
         }
         catch { _indexes = 0; /* not essential: try again next time */ }
     }
@@ -207,8 +214,15 @@ public static class ProcedureEndpoints
             .ToDictionary(x => x.Email, x => PersonName.Tidy(x.DisplayName).Name, StringComparer.OrdinalIgnoreCase);
         var comments = r == null ? new() : await db.ProcComments.Find(x => x.RunId == r.Id && !x.Deleted).SortBy(x => x.At).ToListAsync();
         var read = await db.ProcReads.Find(x => x.Id == ProcReadDoc.Key(p.Id, p.Rev, c.Email)).AnyAsync();
+        var closed = await db.ProcRuns.Find(x => x.ProcedureId == p.Id && x.State == "closed_out").SortByDescending(x => x.ClosedAt).Project(x => x.ClosedAt).ToListAsync();
+        // who can be put on the crew: only worked out for someone about to start a run
+        var startable = p.Status == "approved" && (c.Can("release") || c.Can("verify")) && r?.State is not ("running" or "paused" or "complete");
+        var pick = !startable ? null : (await MembersAsync(db, c.Ws)).Select(m => (m, t: tags.FirstOrDefault(t => Same(t.Email, m.Email)))).Where(x => x.t != null)
+            .Select(x => new { name = x.m.Name, email = x.m.Email, pos = x.m.Pos.Length > 0 ? x.m.Pos : null, roles = x.t!.Roles, perform = x.m.Perform, verify = x.m.Verify }).ToList();
         return new
         {
+            runInfo = new { once = OnceTypes.Contains(p.Type), closedRuns = closed.Count, lastClosedAt = closed.Count > 0 && closed[0] != null ? Utc(closed[0]) : null },
+            crewPick = pick,
             me = Me(c), now = Utc(DateTime.UtcNow),
             labels = new { reviewer = "Shift lead", deviation = "Report Deviation" },
             people = tags.Select(t => new
@@ -233,6 +247,10 @@ public static class ProcedureEndpoints
             run = r == null ? null : new
             {
                 id = r.Id, state = r.State, startedAt = r.StartedAt == null ? null : Utc(r.StartedAt),
+                startedBy = r.StartedBy == null ? null : Person(r.StartedBy), reason = r.Reason.Length > 0 ? r.Reason : null,
+                completedAt = r.CompletedAt == null ? null : Utc(r.CompletedAt), closedAt = r.ClosedAt == null ? null : Utc(r.ClosedAt),
+                closedBy = r.ClosedBy == null ? null : Person(r.ClosedBy), closeNote = r.CloseNote.Length > 0 ? r.CloseNote : null,
+                pauses = r.Pauses.Select(x => new { reason = x.Reason, by = Person(x.By), at = Utc(x.At), resumedAt = x.ResumedAt == null ? null : Utc(x.ResumedAt), resumedBy = x.ResumedBy == null ? null : Person(x.ResumedBy) }),
                 crew = r.Crew.ToDictionary(x => x.Key, x => Person(x.Value)),
                 steps = r.Steps.ToDictionary(x => x.Ref, x => (object)new
                 {
@@ -312,6 +330,10 @@ public static class ProcedureEndpoints
             var ch = new Change(); var v = r.Version;
             var stop = await act(r, ch);
             if (stop != null) return stop;
+            // the last step done (signed off and, where asked, checked) completes the run; an undo opens it again
+            var allDone = p.Steps.Count > 0 && p.Steps.All(s => IsDone(r, s.Ref));
+            if (r.State == "running" && allDone) { r.State = "complete"; r.CompletedAt = DateTime.UtcNow; ch.Log.Add(("complete", "", "")); }
+            else if (r.State == "complete" && !allDone) { r.State = "running"; r.CompletedAt = null; }
             r.Version = v + 1;
             if (cid.Length > 0) { r.Cids.Add(cid); if (r.Cids.Count > KeepCids) r.Cids.RemoveRange(0, r.Cids.Count - KeepCids); }
             var fb = Builders<ProcRun>.Filter;
@@ -605,6 +627,111 @@ public static class ProcedureEndpoints
                 return Task.FromResult<IResult?>(null);
             });
         });
+
+        /* ---- runs: start (with the crew), pause and resume, close out ---- */
+
+        g.MapPost("/{id}/runs", (string ws, string id, StartBody req, MongoStore db, AccessService access, HttpContext http) => StartAsync(ws, id, req, db, access, http));
+        g.MapPost("/{id}/run/{kind:regex(^(pause|resume|closeout)$)}", (string ws, string id, string kind, RunBody req, MongoStore db, AccessService access, HttpContext http) =>
+            RunActAsync(ws, id, kind, req, db, access, http));
+    }
+
+    /// <summary>Starts a run: people who can release or verify. The crew is the shift lead (who does the Supervisor steps and
+    /// checks the others; never also Panel or Field) and one Panel and one Field operator where the procedure has their steps,
+    /// each tagged for that role and allowed to sign off. A start-up or commissioning procedure that has been closed out
+    /// before needs a reason to run again. Only one run of a procedure can be going (or waiting to be closed out).</summary>
+    private static async Task<IResult> StartAsync(string ws, string id, StartBody req, MongoStore db, AccessService access, HttpContext http)
+    {
+        var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+        var p = await ProcAsync(db, c, id); if (p == null || p.Status != "approved") return Gone();
+        if (!(c.Can("release") || c.Can("verify"))) return No("You can't start runs of this procedure.");
+        await EnsureIndexesAsync(db);
+        var cid = Clean(req.Cid, 100);
+        if (cid.Length > 0 && await db.ProcRuns.Find(x => x.ProcedureId == p.Id && x.Cids.Contains(cid)).AnyAsync())
+            return Results.Ok(await DetailAsync(db, c, p, await RunAsync(db, p.Id))); // the same start sent twice
+        var cur = await RunAsync(db, p.Id);
+        if (cur?.State is "running" or "paused") return Conflict($"A run of this procedure is already going{(cur.StartedBy != null ? $", started by {cur.StartedBy.Name}" : "")}.");
+        if (cur?.State == "complete") return Conflict("The last run is complete but not closed out yet. Close it out first.");
+        var reason = Clean(req.Reason, MaxReason);
+        if (OnceTypes.Contains(p.Type) && await db.ProcRuns.Find(x => x.ProcedureId == p.Id && x.State == "closed_out").AnyAsync() && reason.Length == 0)
+            return Bad($"This {p.Type.ToLowerInvariant()} procedure has been run before. Give a reason for running it again.");
+
+        var members = await MembersAsync(db, ws);
+        var tags = await db.ProcPeople.Find(x => x.WorkspaceId == ws).ToListAsync();
+        bool Tagged(string email, string role) => tags.Any(t => Same(t.Email, email) && t.Roles.Contains(role));
+        var crew = new Dictionary<string, ProcPersonDoc>();
+        string? Pick(string key, string role, string? email, bool needed)
+        {
+            email = Clean(email, 200);
+            if (email.Length == 0) return needed ? (role == "super" ? "Choose the shift lead." : $"Choose the {RoleLabel[role]} operator.") : null;
+            var m = members.FirstOrDefault(x => Same(x.Email, email));
+            if (m == null || !Tagged(email, role)) return $"{m?.Name ?? email} isn't tagged {RoleLabel[role]} in this workspace.";
+            if (!m.Perform && (role != "super" || p.Steps.Any(s => s.Role == "super"))) return $"{m.Name} can't sign off steps.";
+            if (role == "super" && !m.Verify) return $"{m.Name} can't check steps, so can't be the shift lead.";
+            crew[key] = new ProcPersonDoc { Name = m.Name, Email = m.Email, Pos = m.Pos };
+            return null;
+        }
+        var b = req.Crew;
+        if (Pick("lead", "super", b?.Lead, true) is { } e1) return Bad(e1);
+        foreach (var role in new[] { "panel", "field" })
+            if (Pick(role, role, role == "panel" ? b?.Panel : b?.Field, p.Steps.Any(s => s.Role == role)) is { } e2) return Bad(e2);
+        if (new[] { "panel", "field" }.Any(k => crew.TryGetValue(k, out var x) && Same(x.Email, crew["lead"].Email)))
+            return Bad("The shift lead checks the crew's steps, so can't also be the Panel or Field operator.");
+        crew["super"] = crew["lead"];
+
+        var now = DateTime.UtcNow;
+        var r = new ProcRun
+        {
+            Id = "run-" + Guid.NewGuid().ToString("N")[..16], WorkspaceId = ws, ProcedureId = p.Id, State = "running", StartedAt = now,
+            StartedBy = new ProcPersonDoc { Name = c.Name, Email = c.Email }, Crew = crew, Reason = reason, Version = 1, Live = p.Id,
+            Cids = cid.Length > 0 ? new() { cid } : new(),
+        };
+        try { await db.ProcRuns.InsertOneAsync(r); }
+        catch (MongoWriteException e) when (e.WriteError.Category == ServerErrorCategory.DuplicateKey)
+        {
+            return Conflict("Someone started a run of this procedure at the same moment. The page has been refreshed.");
+        }
+        await LogAsync(db, c, p, r.Id, "start", detail: string.Join("; ", new[] { reason.Length > 0 ? $"Reason: {reason}" : "", string.Join(", ", crew.Where(x => x.Key != "super").Select(x => $"{x.Key}: {x.Value.Email}")) }.Where(x => x.Length > 0)), at: now);
+        await access.AuditAsync(http.User, ws, "proc.run.start", $"{p.Id}: {r.Id}");
+        return Results.Ok(await DetailAsync(db, c, p, r));
+    }
+
+    /// <summary>Pause (with a reason) and resume: the run's shift lead, or anyone who can release or verify. Close out (with an
+    /// optional note): people who can close out, once every step is done; the run is then read-only.</summary>
+    private static async Task<IResult> RunActAsync(string ws, string id, string kind, RunBody req, MongoStore db, AccessService access, HttpContext http)
+    {
+        var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+        var p = await ProcAsync(db, c, id); if (p == null || p.Status != "approved") return Gone();
+        var reason = Clean(req.Reason, MaxReason);
+        return await ChangeRunAsync(db, c, p, req.RunId, req.Cid, (r, ch) =>
+        {
+            static Task<IResult?> T(IResult? x) => Task.FromResult(x);
+            IResult? Done(string verb, string detail = "") { ch.Log.Add((verb, "", detail)); return null; }
+            var steer = c.Can("release") || c.Can("verify") || IsMe(c, r.Crew.GetValueOrDefault("lead"));
+            var now = DateTime.UtcNow;
+            switch (kind)
+            {
+                case "pause":
+                    if (!steer) return T(No("Only the shift lead, or someone who can start runs, can pause it."));
+                    if (r.State != "running") return T(Conflict(r.State == "paused" ? "The run is already paused." : "The run isn't going."));
+                    if (reason.Length == 0) return T(Bad("Give a reason for pausing the run."));
+                    r.State = "paused";
+                    r.Paused = new ProcPauseDoc { Reason = reason, By = By(c, r), At = now };
+                    r.Pauses.Add(new ProcPauseDoc { Reason = reason, By = By(c, r), At = now });
+                    return T(Done("pause", reason));
+                case "resume":
+                    if (!steer) return T(No("Only the shift lead, or someone who can start runs, can resume it."));
+                    if (r.State != "paused") return T(Conflict("The run isn't paused."));
+                    r.State = "running"; r.Paused = null;
+                    if (r.Pauses.LastOrDefault(x => x.ResumedAt == null) is { } open) { open.ResumedAt = now; open.ResumedBy = By(c, r); }
+                    return T(Done("unpause"));
+                default: // closeout
+                    if (!c.Can("closeout")) return T(No("You can't close out runs."));
+                    if (r.State != "complete") return T(Conflict(r.State == "closed_out" ? "This run is already closed out." : "The run can be closed out once every step is signed off and checked."));
+                    if (r.Devs.FirstOrDefault(x => x.Status == "pending") is { } dv) return T(Conflict($"The deviation at {dv.Ref} hasn't been answered yet."));
+                    r.State = "closed_out"; r.ClosedAt = now; r.ClosedBy = By(c, r); r.CloseNote = Clean(req.Note, MaxText); r.Live = null;
+                    return T(Done("closeout", r.CloseNote));
+            }
+        });
     }
 
     private static async Task<IResult> StepActAsync(string ws, string id, string reff, string kind, ActBody req, MongoStore db, AccessService access, HttpContext http)
@@ -725,7 +852,7 @@ public static class ProcedureEndpoints
 
     /* ---------- New Procedure ---------- */
 
-    private sealed record Member(string Name, string Email, string Pos, bool Review, bool Approve);
+    private sealed record Member(string Name, string Email, string Pos, bool Review, bool Approve, bool Perform = false, bool Verify = false);
 
     /// <summary>Workspace members by name, with what their role may do with procedures. Global administrators are included.</summary>
     private static async Task<List<Member>> MembersAsync(MongoStore db, string ws)
@@ -760,7 +887,7 @@ public static class ProcedureEndpoints
             if (!ps.Contains("see")) continue;
             var name = PersonName.Tidy(u?.DisplayName).Name; if (name.Length == 0 || name.Contains('@')) name = AccessEndpoints.NameFromEmail(email);
             var pos = tags.GetValueOrDefault(email)?.Pos is { Length: > 0 } tp ? tp : u?.Department ?? "";
-            res.Add(new Member(name, email.ToLowerInvariant(), pos, ps.Contains("review"), ps.Contains("approve")));
+            res.Add(new Member(name, email.ToLowerInvariant(), pos, ps.Contains("review"), ps.Contains("approve"), ps.Contains("perform"), ps.Contains("verify")));
         }
         return res.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList();
     }

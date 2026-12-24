@@ -183,6 +183,8 @@ public class ProcPauseDoc
     [BsonElement("reason")] public string Reason { get; set; } = "";
     [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
     [BsonElement("at")] public DateTime At { get; set; }
+    [BsonElement("resumedAt")] public DateTime? ResumedAt { get; set; }
+    [BsonElement("resumedBy"), BsonIgnoreIfNull] public ProcPersonDoc? ResumedBy { get; set; }
 }
 
 /// <summary>One run of a procedure revision. Every change replaces the document only if Version is still the one read,
@@ -204,6 +206,15 @@ public class ProcRun
     [BsonElement("handovers")] public List<ProcHandoverDoc> Handovers { get; set; } = new();
     [BsonElement("completedAt")] public DateTime? CompletedAt { get; set; }
     [BsonElement("closedAt")] public DateTime? ClosedAt { get; set; }
+    [BsonElement("closedBy"), BsonIgnoreIfNull] public ProcPersonDoc? ClosedBy { get; set; }
+    [BsonElement("closeNote"), BsonIgnoreIfDefault] public string CloseNote { get; set; } = "";
+    /// <summary>why a procedure that runs once (start-up, commissioning) is being run again</summary>
+    [BsonElement("reason"), BsonIgnoreIfDefault] public string Reason { get; set; } = "";
+    /// <summary>every pause, kept after it is resumed (the run's history shows the time paused)</summary>
+    [BsonElement("pauses")] public List<ProcPauseDoc> Pauses { get; set; } = new();
+    /// <summary>the procedure's id while the run is going or waiting to be closed out, absent after: a unique index on it
+    /// means a procedure never has two such runs, even if two people press Start at the same moment</summary>
+    [BsonElement("live"), BsonIgnoreIfNull] public string? Live { get; set; }
     [BsonElement("version")] public long Version { get; set; }
     /// <summary>client ids of the last actions, so a repeated request (bad connection) isn't done twice</summary>
     [BsonElement("cids")] public List<string> Cids { get; set; } = new();

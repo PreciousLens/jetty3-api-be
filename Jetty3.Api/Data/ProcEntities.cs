@@ -183,6 +183,19 @@ public class Procedure
     /// <summary>reviewers' suggested changes; nothing changes the document until the author accepts one</summary>
     [BsonElement("sugs")] public List<ProcSugDoc> Sugs { get; set; } = new();
     [BsonElement("threads")] public List<ProcThreadDoc> Threads { get; set; } = new();
+
+    // ---- approve ----
+    /// <summary>when the approvers should have approved (set when it is sent for approval)</summary>
+    [BsonElement("approveDue"), BsonIgnoreIfNull] public DateTime? ApproveDue { get; set; }
+    /// <summary>approvers who have approved this version (cleared when it is sent back)</summary>
+    [BsonElement("approvals")] public List<ProcApprovalDoc> Approvals { get; set; } = new();
+}
+
+public class ProcApprovalDoc
+{
+    [BsonElement("name")] public string Name { get; set; } = "";
+    [BsonElement("email")] public string Email { get; set; } = "";
+    [BsonElement("at")] public DateTime At { get; set; }
 }
 
 /// <summary>A suggested change from a reviewer. Type: text | add | del | move | patch (suggesting mode, brief 9.4y), or the

@@ -67,7 +67,7 @@ public static partial class ProcedureEndpoints
     {
         copies = copies.Select(CopyJson), skipped,
         me = Me(c), now = Utc(DateTime.UtcNow), v = p.Version,
-        can = new { suggest = CanSuggest(c, p), resolve = CanResolve(c, p), comment = CanComment(c, p), finish = CanSuggest(c, p) },
+        can = new { suggest = CanSuggest(c, p), resolve = CanResolve(c, p), comment = CanComment(c, p), finish = CanSuggest(c, p), approve = CanApprove(c, p), sendBack = CanSendBack(c, p) },
         proc = new
         {
             id = p.Id, code = p.Code, title = p.Title, type = p.Type, rev = p.Rev, status = p.Status, route = p.Route,
@@ -75,6 +75,8 @@ public static partial class ProcedureEndpoints
             author = p.Author == null ? null : Person(p.Author),
             reviewers = p.Reviewers.Select(r => new { name = r.Name, email = r.Email, done = RevDoneBy(p, r.Email) }),
             approvers = p.Approvers.Select(Person),
+            approvals = p.Approvals.Select(a => new { name = a.Name, email = a.Email, at = Utc(a.At) }),
+            approveDue = p.ApproveDue == null ? null : Utc(p.ApproveDue), approvedOn = p.ApprovedOn.Length > 0 ? p.ApprovedOn : null,
         },
         doc = DocJson(p),
         sugs = p.Sugs.Where(x => x.St != "withdrawn").Select(SugJson),
@@ -128,6 +130,7 @@ public static partial class ProcedureEndpoints
     {
         var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
         var act = Clean(req.Act, 20); var cid = Clean(req.Cid, 100);
+        if (act is "approve" or "send_back") return await ApproveActAsync(c, ws, id, req, db, access, http);
         var me = new ProcPersonDoc { Name = c.Name, Email = c.Email };
         // a picture must be one the caller uploaded (name and size from storage, never the client)
         DryFile? pic = null;
@@ -345,7 +348,7 @@ public static partial class ProcedureEndpoints
                     if (waiting.Count > 0) return Conflict($"Waiting for {string.Join(" and ", waiting)} to finish reviewing.");
                     var open = OpenOf(p); if (open > 0) return Conflict($"{open} item{(open == 1 ? " is" : "s are")} still open. Answer each one first.");
                     if (p.Approvers.Count == 0) return Bad("Add an approver first.");
-                    p.Status = "awaiting_approval"; p.StatusAt = now; p.Approver = p.Approvers[0]; log = "to_approval"; logDetail = string.Join(", ", p.Approvers.Select(a => a.Name));
+                    p.Status = "awaiting_approval"; p.StatusAt = now; p.Approver = p.Approvers[0]; p.Approvals = new(); p.ApproveDue = AddWorkDays(now, Math.Clamp(p.ApproveDays, 1, 60)); log = "to_approval"; logDetail = string.Join(", ", p.Approvers.Select(a => a.Name));
                     break;
                 }
                 default: return Bad("Unknown action.");
@@ -362,7 +365,7 @@ public static partial class ProcedureEndpoints
             var filter = F.Eq(x => x.Id, p.Id) & F.In(x => x.Status, new[] { "in_review", "resolving" }) & (ver == 0 ? F.Or(F.Eq("version", 0), F.Exists("version", false)) : F.Eq(x => x.Version, ver));
             var up = Builders<Procedure>.Update.Set(x => x.Sugs, p.Sugs).Set(x => x.Threads, p.Threads).Set(x => x.RevDone, p.RevDone)
                 .Set(x => x.Status, p.Status).Set(x => x.StatusAt, p.StatusAt).Set(x => x.Reviewer, p.Reviewer).Set(x => x.Approver, p.Approver)
-                .Set(x => x.OpenItems, OpenOf(p)).Set(x => x.Version, ver + 1);
+                .Set(x => x.OpenItems, OpenOf(p)).Set(x => x.Version, ver + 1).Set(x => x.Approvals, p.Approvals).Set(x => x.ApproveDue, p.ApproveDue);
             if (docChanged) up = up.Set(x => x.Sections, secs).Set(x => x.Steps, steps).Set(x => x.Overview, ov).Set(x => x.EditedAt, now);
             var res = await db.Procedures.UpdateOneAsync(filter, up);
             if (res.MatchedCount == 0) continue; // someone else acted at the same moment: read again and retry

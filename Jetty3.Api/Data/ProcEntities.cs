@@ -195,6 +195,10 @@ public class Procedure
     [BsonElement("gates")] public List<ProcGateDoc> Gates { get; set; } = new();
     /// <summary>the last problem a checker raised, shown to the importer until it is published again</summary>
     [BsonElement("problem"), BsonIgnoreIfNull] public ProcProblemDoc? Problem { get; set; }
+
+    // ---- the procedure checker ----
+    /// <summary>keys of the checker's findings the author dismissed, so they stay dismissed when it checks again</summary>
+    [BsonElement("checkDismissed")] public List<string> CheckDismissed { get; set; } = new();
 }
 
 /// <summary>One check gate of an approved import. Kind: importer | person. State: pending | confirmed.</summary>

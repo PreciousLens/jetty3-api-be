@@ -22,6 +22,7 @@ public static partial class ProcedureEndpoints
     public record EdOverviewB(string? Summary, string? Purpose, string[]? Prereq, string? Start, string? End, string[]? Haz, string[]? Refs, string? Ppe);
     public record EdDocB(string? OverviewNum, EdOverviewB? Overview, EdSectionB[]? Sections);
     public record SaveBody(int? Version, string? Title, EdDocB? Doc);
+    public record DismissBody(string[]? Keys);
     public record SendBody(string? Cid, int? Version, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? Note);
 
     private static readonly string[] NoteKinds = { "warning", "caution", "note" };
@@ -59,6 +60,17 @@ public static partial class ProcedureEndpoints
         });
         g.MapPut("/{id}/content", (string ws, string id, SaveBody req, MongoStore db, AccessService access, HttpContext http) => SaveAsync(ws, id, req, db, access, http));
         g.MapPost("/{id}/send", (string ws, string id, SendBody req, MongoStore db, AccessService access, HttpContext http) => SendAsync(ws, id, req, db, access, http));
+        g.MapPut("/{id}/check/dismissed", async (string ws, string id, DismissBody req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            // the checker's dismissed findings (brief 9.4a): the author's choice, remembered while it is a draft
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
+            var p = await ProcAsync(db, c, id); if (p == null) return Gone();
+            if (!CanEdit(c, p)) return No($"Only {p.Author?.Name ?? "its author"} can change this draft.");
+            var keys = (req.Keys ?? Array.Empty<string>()).Where(k => k != null).Select(k => Clean(k, 120)).Where(k => k.Length > 0).Distinct().Take(500).ToList();
+            var res = await db.Procedures.UpdateOneAsync(x => x.Id == p.Id && x.Status == "draft", Builders<Procedure>.Update.Set(x => x.CheckDismissed, keys));
+            if (res.MatchedCount == 0) return Conflict("It isn't a draft any more.");
+            return Results.Ok(new { dismissed = keys });
+        });
     }
 
     private static async Task<object> EditJsonAsync(MongoStore db, Ctx c, Procedure p)
@@ -77,6 +89,7 @@ public static partial class ProcedureEndpoints
                 sourceFile = src == null ? null : FileJson(src),
             },
             gates = p.Route == "approved" ? GatesJson(c, p) : null,
+            dismissed = p.CheckDismissed,
             doc = DocJson(p),
         };
     }

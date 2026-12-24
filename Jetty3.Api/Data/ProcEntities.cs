@@ -20,6 +20,23 @@ public class ProcReadingDoc
     [BsonElement("unit")] public string Unit { get; set; } = "";
     [BsonElement("min")] public double Min { get; set; }
     [BsonElement("max")] public double Max { get; set; }
+    /// <summary>a draft whose lowest (or highest) limit isn't set yet; Min (or Max) is then not a limit</summary>
+    [BsonElement("noMin"), BsonIgnoreIfDefault] public bool NoMin { get; set; }
+    [BsonElement("noMax"), BsonIgnoreIfDefault] public bool NoMax { get; set; }
+}
+
+/// <summary>A warning (risk to people), caution (risk to equipment) or note above a step. Span: the steps it covers.</summary>
+public class ProcNoteDoc
+{
+    [BsonElement("k")] public string K { get; set; } = "note";
+    [BsonElement("t")] public string T { get; set; } = "";
+    [BsonElement("span"), BsonIgnoreIfDefault] public int Span { get; set; }
+}
+
+public class ProcPicDoc
+{
+    [BsonElement("file")] public DryFile File { get; set; } = new();
+    [BsonElement("cap"), BsonIgnoreIfDefault] public string Cap { get; set; } = "";
 }
 
 /// <summary>One step as written in the procedure. Role = panel | field | super.</summary>
@@ -43,12 +60,34 @@ public class ProcStepDoc
     [BsonElement("pid")] public bool Pid { get; set; }
     /// <summary>import: what the app wasn't sure of ("the app wasn't sure who does 4.2.1"); cleared when the author marks it checked</summary>
     [BsonElement("flag"), BsonIgnoreIfDefault] public string Flag { get; set; } = "";
+
+    // ---- written in the editor (build step j) ----
+    /// <summary>stays the same when the step moves; Ref is worked out from its place</summary>
+    [BsonElement("id"), BsonIgnoreIfDefault] public string Id { get; set; } = "";
+    /// <summary>action parties in order panel, field, super; Role is the first</summary>
+    [BsonElement("roles"), BsonIgnoreIfNull] public List<string>? Roles { get; set; }
+    /// <summary>the name typed for "Others" (super), as typed</summary>
+    [BsonElement("other"), BsonIgnoreIfDefault] public string Other { get; set; } = "";
+    [BsonElement("info"), BsonIgnoreIfDefault] public string Info { get; set; } = "";
+    [BsonElement("notes"), BsonIgnoreIfNull] public List<ProcNoteDoc>? Notes { get; set; }
+    /// <summary>rows of cells; the first row is the header</summary>
+    [BsonElement("table"), BsonIgnoreIfNull] public List<List<string>>? Table { get; set; }
+    [BsonElement("pics"), BsonIgnoreIfNull] public List<ProcPicDoc>? Pics { get; set; }
+    [BsonElement("files"), BsonIgnoreIfNull] public List<DryFile>? Files { get; set; }
+    [BsonElement("links"), BsonIgnoreIfNull] public List<string>? Links { get; set; }
 }
 
 public class ProcSectionDoc
 {
     [BsonElement("key")] public string Key { get; set; } = "";
     [BsonElement("title")] public string Title { get; set; } = "";
+    /// <summary>editor: stays the same when the section moves</summary>
+    [BsonElement("id"), BsonIgnoreIfDefault] public string Id { get; set; } = "";
+    /// <summary>the chapter its number starts with ("4" in 4.2); "" numbers sections 1, 2, 3</summary>
+    [BsonElement("ch"), BsonIgnoreIfNull] public string? Ch { get; set; }
+    /// <summary>initial and intermediate (final for the last section) steady conditions, one line each</summary>
+    [BsonElement("init"), BsonIgnoreIfNull] public List<string>? Init { get; set; }
+    [BsonElement("fin"), BsonIgnoreIfNull] public List<string>? Fin { get; set; }
 }
 
 public class ProcHazardDoc
@@ -66,6 +105,8 @@ public class ProcReferenceDoc
 /// <summary>"1–3 Overview": headings follow the company's procedure standard. Plain text.</summary>
 public class ProcOverviewDoc
 {
+    /// <summary>Description and Summary</summary>
+    [BsonElement("summary"), BsonIgnoreIfDefault] public string Summary { get; set; } = "";
     [BsonElement("purpose")] public List<string> Purpose { get; set; } = new();
     [BsonElement("prerequisites")] public List<string> Prerequisites { get; set; } = new();
     [BsonElement("start")] public string Start { get; set; } = "";
@@ -127,6 +168,10 @@ public class Procedure
     [BsonElement("openItems")] public int OpenItems { get; set; }
     /// <summary>the client id of the request that created it, so a repeated request doesn't create a second one</summary>
     [BsonElement("cid"), BsonIgnoreIfDefault] public string Cid { get; set; } = "";
+    /// <summary>goes up by one with every save from the editor; a save based on an older version is refused</summary>
+    [BsonElement("version")] public int Version { get; set; }
+    /// <summary>client ids of Send for Review requests, so a repeated request isn't sent twice</summary>
+    [BsonElement("sendCid"), BsonIgnoreIfDefault] public string SendCid { get; set; } = "";
 }
 
 public class ProcHoldDoc

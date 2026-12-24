@@ -11,7 +11,7 @@ namespace Jetty3.Api.Endpoints;
 /// Who may do what comes from Settings › Roles, "Procedures" (proc.see, proc.perform, proc.verify, …); a step is signed
 /// by the person assigned to its role in the run's crew. Sign-offs, holds, deviations and the activity log are never edited;
 /// times are the server's. The tab only works where the "proc" module is switched on (off by default everywhere).</summary>
-public static class ProcedureEndpoints
+public static partial class ProcedureEndpoints
 {
     private const int MaxText = 4000, MaxReason = 1000, MaxFiles = 6, KeepCids = 400, UndoSeconds = 20;
     private const long MaxFileBytes = 15L * 1024 * 1024;
@@ -411,6 +411,7 @@ public static class ProcedureEndpoints
         });
 
         g.MapPost("", (string ws, NewBody req, MongoStore db, AccessService access, HttpContext http) => CreateAsync(ws, req, db, access, http));
+        MapEditor(g); // the draft editor: GET /{id}/edit, PUT /{id}/content, POST /{id}/send (ProcedureEditor.cs)
 
         g.MapGet("/{id}", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
         {
@@ -563,7 +564,7 @@ public static class ProcedureEndpoints
                 if (s.Reading is { } rd)
                 {
                     if (req.Value is not { } v || double.IsNaN(v) || double.IsInfinity(v)) return Bad("Enter a value to sign off.");
-                    var dv = r.Devs.FirstOrDefault(x => x.Ref == reff); var outOf = v < rd.Min || v > rd.Max;
+                    var dv = r.Devs.FirstOrDefault(x => x.Ref == reff); var outOf = OutOf(rd, v);
                     if (outOf && dv != null && dv.Value == v && dv.Status == "pending") return Conflict("The deviation for this value hasn't been answered yet.");
                     if (outOf && !(dv != null && dv.Value == v && dv.Status == "accepted"))
                         return Bad($"{Num(v)} {rd.Unit} is outside the limit of {Num(rd.Min)} to {Num(rd.Max)} {rd.Unit}.");
@@ -801,7 +802,7 @@ public static class ProcedureEndpoints
                     if (st != null) return Conflict($"{reff} is already {StepState(st)}.");
                     if (rd == null || req.Value is not { ValueKind: System.Text.Json.JsonValueKind.Number } jv || !jv.TryGetDouble(out var v) || double.IsNaN(v) || double.IsInfinity(v))
                         return Bad("Enter the reading first.");
-                    if (v >= rd.Min && v <= rd.Max) return Bad($"{Num(v)} {rd.Unit} is within the limit. No deviation needed.");
+                    if (!OutOf(rd, v)) return Bad($"{Num(v)} {rd.Unit} is within the limit. No deviation needed.");
                     var cur = r.Devs.FirstOrDefault(x => x.Ref == reff);
                     if (cur != null && cur.Value == v && cur.Status == "pending") return Results.Ok(await DetailAsync(db, c, p, r));
                     if (await Box() is { } e) return e;
@@ -958,13 +959,10 @@ public static class ProcedureEndpoints
             var from = await ProcAsync(db, c, Clean(req.From, 100));
             if (from == null) return Bad("Choose the procedure to copy.");
             p.CopiedFrom = from.Id; p.OverviewNum = from.OverviewNum; p.Overview = from.Overview;
-            p.Sections = from.Sections.Select(x => new ProcSectionDoc { Key = x.Key, Title = x.Title }).ToList();
-            p.Steps = from.Steps.Select(x => new ProcStepDoc
-            {
-                Ref = x.Ref, Section = x.Section, Text = x.Text, Role = x.Role, Caution = x.Caution, Photo = x.Photo, Note = x.Note, Verify = x.Verify,
-                HoldPoint = x.HoldPoint, Free = x.Free, After = x.After, Pid = x.Pid,
-                Reading = x.Reading == null ? null : new ProcReadingDoc { Label = x.Reading.Label, Unit = x.Reading.Unit, Min = x.Reading.Min, Max = x.Reading.Max },
-            }).ToList();
+            // every field of the sections and steps (notes, pictures, tables, steady conditions); import flags are not copied
+            p.Sections = from.Sections.Select(x => MongoDB.Bson.Serialization.BsonSerializer.Deserialize<ProcSectionDoc>(MongoDB.Bson.BsonExtensionMethods.ToBsonDocument(x))).ToList();
+            p.Steps = from.Steps.Select(x => MongoDB.Bson.Serialization.BsonSerializer.Deserialize<ProcStepDoc>(MongoDB.Bson.BsonExtensionMethods.ToBsonDocument(x))).ToList();
+            foreach (var st in p.Steps) st.Flag = "";
         }
         else if (start == "import")
         {

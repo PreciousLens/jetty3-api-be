@@ -41,6 +41,8 @@ public class ProcStepDoc
     /// <summary>prerequisite is this step instead of the one above</summary>
     [BsonElement("after"), BsonIgnoreIfDefault] public string After { get; set; } = "";
     [BsonElement("pid")] public bool Pid { get; set; }
+    /// <summary>import: what the app wasn't sure of ("the app wasn't sure who does 4.2.1"); cleared when the author marks it checked</summary>
+    [BsonElement("flag"), BsonIgnoreIfDefault] public string Flag { get; set; } = "";
 }
 
 public class ProcSectionDoc
@@ -83,7 +85,7 @@ public class Procedure
     [BsonElement("type")] public string Type { get; set; } = "";
     [BsonElement("phase")] public string Phase { get; set; } = "";
     [BsonElement("rev")] public string Rev { get; set; } = "";
-    /// <summary>draft | in_review | approved | superseded</summary>
+    /// <summary>draft | in_review | resolving | awaiting_approval | waiting_for_checks | approved | superseded</summary>
     [BsonElement("status")] public string Status { get; set; } = "draft";
     [BsonElement("statusAt")] public DateTime? StatusAt { get; set; }
     [BsonElement("owner"), BsonIgnoreIfNull] public ProcPersonDoc? Owner { get; set; }
@@ -102,6 +104,29 @@ public class Procedure
     [BsonElement("deleted")] public bool Deleted { get; set; }
     [BsonElement("createdAt")] public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     [BsonElement("createdBy")] public string CreatedBy { get; set; } = "";
+
+    // ---- authoring (New Procedure wizard) ----
+    /// <summary>draft: goes through review and approval; approved: an imported approved document, which goes through check gates</summary>
+    [BsonElement("route")] public string Route { get; set; } = "draft";
+    /// <summary>import | blank | copy</summary>
+    [BsonElement("start"), BsonIgnoreIfDefault] public string Start { get; set; } = "";
+    [BsonElement("copiedFrom"), BsonIgnoreIfDefault] public string CopiedFrom { get; set; } = "";
+    [BsonElement("reviewers")] public List<ProcPersonDoc> Reviewers { get; set; } = new();
+    [BsonElement("approvers")] public List<ProcPersonDoc> Approvers { get; set; } = new();
+    [BsonElement("reviewDays")] public int ReviewDays { get; set; } = 5;
+    [BsonElement("approveDays")] public int ApproveDays { get; set; } = 3;
+    /// <summary>approved import: as written on the signed document</summary>
+    [BsonElement("approvedOn"), BsonIgnoreIfDefault] public string ApprovedOn { get; set; } = "";
+    [BsonElement("approvedBy")] public List<ProcPersonDoc> ApprovedBy { get; set; } = new();
+    /// <summary>the uploaded document in storedFiles (for an approved import it is also the signed copy)</summary>
+    [BsonElement("sourceFile"), BsonIgnoreIfDefault] public string SourceFile { get; set; } = "";
+    /// <summary>who has it now in the flow (approver, checker), for the list</summary>
+    [BsonElement("approver"), BsonIgnoreIfNull] public ProcPersonDoc? Approver { get; set; }
+    [BsonElement("checker"), BsonIgnoreIfNull] public ProcPersonDoc? Checker { get; set; }
+    /// <summary>suggestions and comments the author still has to answer (resolving)</summary>
+    [BsonElement("openItems")] public int OpenItems { get; set; }
+    /// <summary>the client id of the request that created it, so a repeated request doesn't create a second one</summary>
+    [BsonElement("cid"), BsonIgnoreIfDefault] public string Cid { get; set; } = "";
 }
 
 public class ProcHoldDoc

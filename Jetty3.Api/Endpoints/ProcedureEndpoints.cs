@@ -26,6 +26,18 @@ public static class ProcedureEndpoints
     public record ActBody(string? Cid, string? RunId, string? Reason, string? To, string? Note, System.Text.Json.JsonElement? Value, bool? Ok, CommentBody? Comment);
     public record CidBody(string? Cid, string? RunId);
     public record TagBody(string[]? Roles, string? Pos);
+    public record NewReading(string? Label, string? Unit, double? Min, double? Max);
+    public record NewStep(string? Ref, string? Section, string? Text, string? Role, string? Caution, NewReading? Reading, bool? Photo, bool? Note, bool? Verify,
+        bool? HoldPoint, bool? Free, string? After, string? Flag);
+    public record NewSection(string? Key, string? Title);
+    public record NewHazard(string? Title, string? Text);
+    public record NewRef(string? Kind, string? Text);
+    public record NewOverview(string[]? Purpose, string[]? Prerequisites, string? Start, string? End, NewHazard[]? Hazards, string? Ppe, NewRef[]? References);
+    public record NewContent(string? OverviewNum, NewOverview? Overview, NewSection[]? Sections, NewStep[]? Steps);
+    public record NewBody(string? Cid, string? Start, string? Route, string? From, string? Title, string? Code, string? Type, string? Originator,
+        string? Rev, string? ApprovedOn, string[]? ApprovedBy, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? File, NewContent? Content);
+    private const int MaxSteps = 2000, MaxSections = 200;
+    private static readonly string[] TypeNames = { "Start-up", "Commissioning", "Normal operating", "Checklist", "Maintenance", "Emergency response" };
 
     /// <summary>The caller: role in the workspace, the procedure permissions it has, and how the caller is named.</summary>
     private sealed record Ctx(string Role, string Ws, string Email, string Name, HashSet<string> Perms, List<string> StepRoles)
@@ -59,8 +71,27 @@ public static class ProcedureEndpoints
                 new CreateIndexOptions<ProcCommentDoc> { Unique = true, PartialFilterExpression = Builders<ProcCommentDoc>.Filter.Exists(x => x.Cid) }));
             await db.ProcEvents.Indexes.CreateOneAsync(new CreateIndexModel<ProcEventDoc>(Builders<ProcEventDoc>.IndexKeys.Ascending(x => x.ProcedureId).Descending(x => x.At)));
             await db.ProcPeople.Indexes.CreateOneAsync(new CreateIndexModel<ProcPersonTag>(Builders<ProcPersonTag>.IndexKeys.Ascending(x => x.WorkspaceId)));
+            await db.Procedures.Indexes.CreateOneAsync(new CreateIndexModel<Procedure>(Builders<Procedure>.IndexKeys.Ascending(x => x.WorkspaceId).Ascending(x => x.CreatedBy).Ascending(x => x.Cid),
+                new CreateIndexOptions<Procedure> { Unique = true, PartialFilterExpression = Builders<Procedure>.Filter.Exists(x => x.Cid) }));
         }
         catch { _indexes = 0; /* not essential: try again next time */ }
+    }
+
+    /// <summary>The procedure permissions a workspace role has: one read (same rule as AccessService.AllowedAsync: the workspace's
+    /// row, then "*", then the default). Administrators have all of them.</summary>
+    private static async Task<HashSet<string>> PermsAsync(MongoStore db, string role, string ws)
+    {
+        var perms = new HashSet<string>();
+        if (role == WsRoles.Admin) { perms.Add("admin"); foreach (var p in PermNames) perms.Add(p); return perms; }
+        var rows = await db.Permissions.Find(x => x.Role == role && (x.Scope == ws || x.Scope == "*") && x.Permission.StartsWith("proc.")).ToListAsync();
+        foreach (var p in PermNames)
+        {
+            var key = "proc." + p;
+            if (PermissionCatalog.Locked(key, role)) { perms.Add(p); continue; }
+            var o = rows.FirstOrDefault(x => x.Permission == key && x.Scope == ws) ?? rows.FirstOrDefault(x => x.Permission == key && x.Scope == "*");
+            if (o?.Allowed ?? PermissionCatalog.Default(key, role)) perms.Add(p);
+        }
+        return perms;
     }
 
     /// <summary>null = no access, or the module is off (an administrator may still look).</summary>
@@ -69,20 +100,7 @@ public static class ProcedureEndpoints
         var role = await access.RoleInAsync(user, ws);
         if (role == null) return null;
         if (role != WsRoles.Admin && !await db.Modules.Find(x => x.Id == WorkspaceModule.Key(ws, "proc")).AnyAsync()) return null;
-        var perms = new HashSet<string>();
-        if (role == WsRoles.Admin) { perms.Add("admin"); foreach (var p in PermNames) perms.Add(p); }
-        else
-        {
-            // one read for all procedure permissions (same rule as AccessService.AllowedAsync: workspace row, then "*", then the default)
-            var rows = await db.Permissions.Find(x => x.Role == role && (x.Scope == ws || x.Scope == "*") && x.Permission.StartsWith("proc.")).ToListAsync();
-            foreach (var p in PermNames)
-            {
-                var key = "proc." + p;
-                if (PermissionCatalog.Locked(key, role)) { perms.Add(p); continue; }
-                var o =rows.FirstOrDefault(x => x.Permission == key && x.Scope == ws) ?? rows.FirstOrDefault(x => x.Permission == key && x.Scope == "*");
-                if (o?.Allowed ?? PermissionCatalog.Default(key, role)) perms.Add(p);
-            }
-        }
+        var perms = await PermsAsync(db, role, ws);
         if (!perms.Contains("see")) return null;
         var email = user.Email();
         var me = await db.Users.Find(x => x.Email == email).Project(x => new { x.DisplayName }).FirstOrDefaultAsync();
@@ -168,7 +186,7 @@ public static class ProcedureEndpoints
         caution = s.Caution.Length > 0 ? s.Caution : null,
         reading = s.Reading == null ? null : new { label = s.Reading.Label, unit = s.Reading.Unit, min = s.Reading.Min, max = s.Reading.Max },
         photo = s.Photo, note = s.Note, verify = s.Verify, holdPoint = s.HoldPoint, free = s.Free,
-        after = s.After.Length > 0 ? s.After : null, pid = s.Pid,
+        after = s.After.Length > 0 ? s.After : null, pid = s.Pid, flag = s.Flag.Length > 0 ? s.Flag : null,
     };
 
     private static object Comment(ProcCommentDoc x, Ctx c) => new
@@ -201,7 +219,7 @@ public static class ProcedureEndpoints
             overviewRead = read,
             proc = new
             {
-                id = p.Id, code = p.Code, title = p.Title, rev = p.Rev, type = p.Type, status = p.Status, signedPdf = p.SignedPdf.Length > 0,
+                id = p.Id, code = p.Code, title = p.Title, rev = p.Rev, type = p.Type, status = p.Status, signedPdf = p.SignedPdf.Length > 0, route = p.Route,
                 overviewNum = p.OverviewNum, sections = p.Sections.Select(x => new { key = x.Key, title = x.Title }), steps = p.Steps.Select(Step),
                 overview = p.Overview == null ? null : new
                 {
@@ -350,13 +368,27 @@ public static class ProcedureEndpoints
                 {
                     id = p.Id, code = p.Code, title = p.Title, type = p.Type, phase = p.Phase.Length > 0 ? p.Phase : null, rev = p.Rev, status = p.Status,
                     statusAt = p.StatusAt == null ? null : Utc(p.StatusAt), steps = p.Steps.Count,
-                    owner = p.Owner == null ? null : Person(p.Owner), author = p.Author == null ? null : Person(p.Author), reviewer = p.Reviewer == null ? null : Person(p.Reviewer),
+                    owner = p.Owner == null ? null : Person(p.Owner), author = p.Author == null ? null : Person(p.Author),
+                    reviewer = (p.Reviewer ?? p.Reviewers.FirstOrDefault()) is { } rv ? Person(rv) : null,
+                    approver = p.Approver == null ? null : Person(p.Approver), checker = p.Checker == null ? null : Person(p.Checker),
+                    openItems = p.OpenItems > 0 ? p.OpenItems : (int?)null, route = p.Route,
                     editedAt = p.EditedAt == null ? null : Utc(p.EditedAt), nextReview = p.NextReview.Length > 0 ? p.NextReview : null,
                     signedPdf = p.SignedPdf.Length > 0, prevRev = p.PrevRev.Length > 0 ? p.PrevRev : null,
                     run = RunRow(p, runs.GetValueOrDefault(p.Id)),
                 }),
             });
         });
+
+        // New Procedure: the people who can be picked (members of the workspace), and whether their role may review or approve
+        g.MapGet("/people", async (string ws, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
+            if (!c.Can("write")) return No("You can't create procedures in this workspace.");
+            http.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Ok(new { people = (await MembersAsync(db, ws)).Select(m => new { name = m.Name, email = m.Email, pos = m.Pos.Length > 0 ? m.Pos : null, review = m.Review, approve = m.Approve }), oneCanReviewAndApprove = false });
+        });
+
+        g.MapPost("", (string ws, NewBody req, MongoStore db, AccessService access, HttpContext http) => CreateAsync(ws, req, db, access, http));
 
         g.MapGet("/{id}", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
         {
@@ -399,7 +431,7 @@ public static class ProcedureEndpoints
         g.MapPost("/files", async (string ws, HttpRequest request, MongoStore db, AccessService access) =>
         {
             var c = await CtxAsync(db, access, request.HttpContext.User, ws); if (c == null) return No("Not allowed");
-            if (!c.Can("perform") && !c.Can("verify")) return No("You can't add files to procedures.");
+            if (!c.Can("perform") && !c.Can("verify") && !c.Can("write")) return No("You can't add files to procedures.");
             if (!request.HasFormContentType) return Bad("Send the file as multipart/form-data");
             var form = await request.ReadFormAsync();
             var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
@@ -689,5 +721,187 @@ public static class ProcedureEndpoints
             }
             return Results.StatusCode(405);
         });
+    }
+
+    /* ---------- New Procedure ---------- */
+
+    private sealed record Member(string Name, string Email, string Pos, bool Review, bool Approve);
+
+    /// <summary>Workspace members by name, with what their role may do with procedures. Global administrators are included.</summary>
+    private static async Task<List<Member>> MembersAsync(MongoStore db, string ws)
+    {
+        // the same rule as AccessService.RolesAsync: the best role from e-mail-domain groups, then a member row, administrators everywhere
+        var rows = await db.Members.Find(x => x.WorkspaceId == ws).ToListAsync();
+        var admins = await db.Users.Find(x => x.IsAdmin && x.Status != "suspended").Project(x => x.Email).ToListAsync();
+        var byEmail = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var groupRoles = await db.GroupRoles.Find(x => x.WorkspaceId == ws).ToListAsync();
+        if (groupRoles.Count > 0)
+        {
+            var groups = (await db.Groups.Find(FilterDefinition<AccessGroup>.Empty).ToListAsync()).Where(g => groupRoles.Any(r => r.GroupId == g.Id)).ToList();
+            var all = await db.Users.Find(x => x.Status != "suspended").Project(x => x.Email).ToListAsync();
+            static int Rank(string r) => r switch { WsRoles.Owner => 5, WsRoles.Editor => 4, WsRoles.Contributor => 3, WsRoles.Signatory => 2, WsRoles.Viewer => 1, _ => 0 };
+            foreach (var e in all)
+                foreach (var g in groups.Where(g => AccessService.DomainMatches(e, g.Domains)))
+                    foreach (var gr in groupRoles.Where(r => r.GroupId == g.Id))
+                        if (!byEmail.TryGetValue(e, out var cur) || Rank(gr.Role) > Rank(cur)) byEmail[e] = gr.Role;
+        }
+        foreach (var m in rows) byEmail[m.Email] = m.Role;
+        foreach (var a in admins) byEmail[a] = WsRoles.Admin;
+        var emails = byEmail.Keys.ToList();
+        var users = (await db.Users.Find(x => emails.Contains(x.Email)).ToListAsync()).ToDictionary(x => x.Email, StringComparer.OrdinalIgnoreCase);
+        var tags = (await db.ProcPeople.Find(x => x.WorkspaceId == ws).ToListAsync()).ToDictionary(x => x.Email, StringComparer.OrdinalIgnoreCase);
+        var perms = new Dictionary<string, HashSet<string>>();
+        var res = new List<Member>();
+        foreach (var (email, role) in byEmail)
+        {
+            var u = users.GetValueOrDefault(email);
+            if (u != null && (u.Status == "suspended" || (u.AccessEnds is { } end && end.Date < DateTime.UtcNow.Date))) continue;
+            if (!perms.TryGetValue(role, out var ps)) perms[role] = ps = await PermsAsync(db, role, ws);
+            if (!ps.Contains("see")) continue;
+            var name = PersonName.Tidy(u?.DisplayName).Name; if (name.Length == 0 || name.Contains('@')) name = AccessEndpoints.NameFromEmail(email);
+            var pos = tags.GetValueOrDefault(email)?.Pos is { Length: > 0 } tp ? tp : u?.Department ?? "";
+            res.Add(new Member(name, email.ToLowerInvariant(), pos, ps.Contains("review"), ps.Contains("approve")));
+        }
+        return res.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static string Slug(string s)
+    {
+        var sb = new System.Text.StringBuilder();
+        foreach (var ch in s.ToLowerInvariant()) sb.Append(char.IsAsciiLetterOrDigit(ch) ? ch : '-');
+        var r = System.Text.RegularExpressions.Regex.Replace(sb.ToString(), "-+", "-").Trim('-');
+        return (r.Length > 40 ? r[..40].TrimEnd('-') : r) is { Length: > 0 } x ? x : "procedure";
+    }
+    private static readonly System.Text.RegularExpressions.Regex RefRe = new(@"^[A-Za-z0-9][A-Za-z0-9.\-]{0,19}$");
+    private static List<string> Lines(IEnumerable<string>? xs, int max, int len) =>
+        (xs ?? Array.Empty<string>()).Select(x => Clean(x, len)).Where(x => x.Length > 0).Take(max).ToList();
+
+    /// <summary>The draft as the wizard sends it, checked again here: permission, type, people (four eyes; the originator never
+    /// reviews or approves), and an import's sections and steps. Answers with the new procedure's id.</summary>
+    private static async Task<IResult> CreateAsync(string ws, NewBody req, MongoStore db, AccessService access, HttpContext http)
+    {
+        var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
+        if (!c.Can("write")) return No("You can't create procedures in this workspace.");
+        await EnsureIndexesAsync(db);
+        var cid = Clean(req.Cid, 100);
+        if (cid.Length > 0 && await db.Procedures.Find(x => x.WorkspaceId == ws && x.Cid == cid && x.CreatedBy == c.Email).Project(x => x.Id).FirstOrDefaultAsync() is { } again)
+            return Results.Ok(new { id = again }); // the same request sent twice
+        var start = req.Start ?? ""; if (start is not ("import" or "blank" or "copy")) return Bad("Choose how to start.");
+        var approved = start == "import" && req.Route == "approved";
+        var title = Clean(req.Title, 200); if (title.Length == 0) return Bad("Add a name.");
+        var type = Clean(req.Type, 80); if (!TypeNames.Contains(type)) return Bad("Choose a type.");
+        var members = await MembersAsync(db, ws);
+        Member? Who(string? e) => members.FirstOrDefault(m => Same(m.Email, e));
+        ProcPersonDoc Doc(Member m) => new() { Name = m.Name, Email = m.Email, Pos = m.Pos };
+        var orig = Who(req.Originator) ?? (Same(req.Originator, c.Email) ? new Member(c.Name, c.Email, "", false, false) : null);
+        if (orig == null) return Bad("Choose the originator.");
+
+        var p = new Procedure
+        {
+            WorkspaceId = ws, Title = title, Code = Clean(req.Code, 60), Type = type, Status = "draft", StatusAt = DateTime.UtcNow, EditedAt = DateTime.UtcNow,
+            Owner = Doc(orig), Author = Doc(orig), Route = approved ? "approved" : "draft", Start = start, CreatedBy = c.Email, Cid = cid,
+        };
+        if (approved)
+        {
+            p.Rev = Clean(req.Rev, 12); if (p.Rev.Length == 0) return Bad("Add the revision.");
+            p.ApprovedOn = Clean(req.ApprovedOn, 10);
+            if (!DateTime.TryParseExact(p.ApprovedOn, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)) return Bad("Add the date it was approved.");
+            var by = (req.ApprovedBy ?? Array.Empty<string>()).Where(x => x != null).Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Take(10).Select(Who).ToList();
+            if (by.Count == 0) return Bad("Add who approved it.");
+            if (by.Any(x => x == null)) return Bad("Someone in Approved By isn't a member of this workspace.");
+            p.ApprovedBy = by.Select(x => Doc(x!)).ToList();
+        }
+        else
+        {
+            p.Rev = "0.1";
+            var rv = (req.Reviewers ?? Array.Empty<string>()).Where(x => x != null).Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Take(10).Select(Who).ToList();
+            var ap = (req.Approvers ?? Array.Empty<string>()).Where(x => x != null).Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Take(10).Select(Who).ToList();
+            if (rv.Count == 0 || ap.Count == 0) return Bad("Add at least one reviewer and one approver.");
+            if (rv.Any(x => x == null) || ap.Any(x => x == null)) return Bad("Reviewers and approvers must be members of this workspace.");
+            if (rv.FirstOrDefault(x => !x!.Review) is { } nr) return Bad($"{nr.Name} can't review procedures.");
+            if (ap.FirstOrDefault(x => !x!.Approve) is { } na) return Bad($"{na.Name} can't approve procedures.");
+            if (rv.Concat(ap).Any(x => Same(x!.Email, orig.Email))) return Bad("The originator can't also review or approve it.");
+            if (rv.Any(x => ap.Any(a => Same(a!.Email, x!.Email)))) return Bad("One person can't both review and approve it.");
+            p.Reviewers = rv.Select(x => Doc(x!)).ToList(); p.Approvers = ap.Select(x => Doc(x!)).ToList();
+            p.ReviewDays = Math.Clamp(req.ReviewDays ?? 5, 1, 60); p.ApproveDays = Math.Clamp(req.ApproveDays ?? 3, 1, 60);
+        }
+
+        if (start == "copy")
+        {
+            var from = await ProcAsync(db, c, Clean(req.From, 100));
+            if (from == null) return Bad("Choose the procedure to copy.");
+            p.CopiedFrom = from.Id; p.OverviewNum = from.OverviewNum; p.Overview = from.Overview;
+            p.Sections = from.Sections.Select(x => new ProcSectionDoc { Key = x.Key, Title = x.Title }).ToList();
+            p.Steps = from.Steps.Select(x => new ProcStepDoc
+            {
+                Ref = x.Ref, Section = x.Section, Text = x.Text, Role = x.Role, Caution = x.Caution, Photo = x.Photo, Note = x.Note, Verify = x.Verify,
+                HoldPoint = x.HoldPoint, Free = x.Free, After = x.After, Pid = x.Pid,
+                Reading = x.Reading == null ? null : new ProcReadingDoc { Label = x.Reading.Label, Unit = x.Reading.Unit, Min = x.Reading.Min, Max = x.Reading.Max },
+            }).ToList();
+        }
+        else if (start == "import")
+        {
+            var ct = req.Content; if (ct?.Steps == null || ct.Steps.Length == 0) return Bad("The document had no steps.");
+            if (ct.Steps.Length > MaxSteps || (ct.Sections?.Length ?? 0) > MaxSections) return Bad("The document is too long to import.");
+            if (ct.Steps.Any(x => x == null) || (ct.Sections ?? Array.Empty<NewSection>()).Any(x => x == null)) return Bad("The document couldn't be read.");
+            if (ct.Steps.Sum(x => (long)(x.Text?.Length ?? 0) + (x.Caution?.Length ?? 0)) > 4_000_000) return Bad("The document is too long to import.");
+            var secs = new List<ProcSectionDoc>();
+            foreach (var x in ct.Sections ?? Array.Empty<NewSection>())
+            {
+                var k = Clean(x.Key, 20); if (!RefRe.IsMatch(k) || secs.Any(y => y.Key == k)) return Bad($"Activity \"{k}\" can't be read.");
+                secs.Add(new ProcSectionDoc { Key = k, Title = Clean(x.Title, 200) });
+            }
+            var steps = new List<ProcStepDoc>();
+            foreach (var x in ct.Steps)
+            {
+                var r = Clean(x.Ref, 20);
+                if (!RefRe.IsMatch(r) || steps.Any(y => y.Ref == r)) return Bad($"Step \"{r}\" can't be read.");
+                var sec = Clean(x.Section, 20); if (secs.All(y => y.Key != sec)) return Bad($"Step {r} isn't in an activity.");
+                var role = (x.Role ?? "").ToLowerInvariant(); if (!StepRoles.Contains(role)) role = "panel";
+                ProcReadingDoc? rd = null;
+                if (x.Reading is { } nr)
+                {
+                    if (nr.Min is not { } lo || nr.Max is not { } hi || !double.IsFinite(lo) || !double.IsFinite(hi) || lo > hi) return Bad($"The limits of {r} can't be read.");
+                    rd = new ProcReadingDoc { Label = Clean(nr.Label, 80) is { Length: > 0 } l ? l : "Reading", Unit = Clean(nr.Unit, 20), Min = lo, Max = hi };
+                }
+                steps.Add(new ProcStepDoc
+                {
+                    Ref = r, Section = sec, Text = Clean(x.Text, MaxText), Role = role, Caution = Clean(x.Caution, MaxText), Reading = rd,
+                    Photo = x.Photo == true, Note = x.Note == true, Verify = x.Verify == true, HoldPoint = x.HoldPoint == true, Free = x.Free == true,
+                    After = Clean(x.After, 20), Flag = Clean(x.Flag, 300),
+                });
+            }
+            foreach (var st in steps) if (st.After.Length > 0 && steps.All(y => y.Ref != st.After)) st.After = "";
+            p.Sections = secs.Where(sx => steps.Any(st => st.Section == sx.Key)).ToList(); p.Steps = steps;
+            p.OverviewNum = Clean(ct.OverviewNum, 12) is { Length: > 0 } on ? on : "1";
+            var o = ct.Overview;
+            p.Overview = o == null ? null : new ProcOverviewDoc
+            {
+                Purpose = Lines(o.Purpose, 50, 2000), Prerequisites = Lines(o.Prerequisites, 100, 1000), Start = Clean(o.Start, 4000), End = Clean(o.End, 4000), Ppe = Clean(o.Ppe, 2000),
+                Hazards = (o.Hazards ?? Array.Empty<NewHazard>()).Where(h => h != null).Take(100).Select(h => new ProcHazardDoc { Title = Clean(h.Title, 200), Text = Clean(h.Text, 2000) }).Where(h => h.Title.Length + h.Text.Length > 0).ToList(),
+                References = (o.References ?? Array.Empty<NewRef>()).Where(h => h != null).Take(100).Select(h => new ProcReferenceDoc { Kind = Clean(h.Kind, 60), Text = Clean(h.Text, 500) }).Where(h => h.Text.Length > 0).ToList(),
+            };
+            var fid = Clean(req.File, 100);
+            if (fid.Length > 0)
+            {
+                if (await FilesAsync(db, c, new[] { fid }) is not { Count: 1 }) return Bad("Upload the document again.");
+                p.SourceFile = fid; // the signed PDF itself is added with the check gates; this is the Word document it was read from
+            }
+        }
+
+        var baseId = Slug(p.Code.Length > 0 ? p.Code : title); var id = baseId;
+        if (baseId is "people" or "files" or "new") id = baseId = "procedure-" + baseId; // ids that are also routes
+        for (var i = 2; await db.Procedures.Find(x => x.Id == id).AnyAsync(); i++) id = $"{baseId}-{i}";
+        p.Id = id;
+        try { await db.Procedures.InsertOneAsync(p); }
+        catch (MongoWriteException e) when (e.WriteError.Category == ServerErrorCategory.DuplicateKey)
+        {
+            if (cid.Length > 0 && await db.Procedures.Find(x => x.WorkspaceId == ws && x.Cid == cid && x.CreatedBy == c.Email).Project(x => x.Id).FirstOrDefaultAsync() is { } same)
+                return Results.Ok(new { id = same }); // the same request, sent twice at once
+            return Conflict("Someone created a procedure with the same number at the same moment. Try again.");
+        }
+        await LogAsync(db, c, p, "", start == "import" ? "import" : start == "copy" ? "copy" : "create", detail: approved ? $"Approved Rev {p.Rev}" : "");
+        await access.AuditAsync(http.User, ws, "proc.create", $"{p.Id}: {p.Title}");
+        return Results.Ok(new { id = p.Id });
     }
 }

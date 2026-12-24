@@ -1,0 +1,249 @@
+using MongoDB.Bson;
+using MongoDB.Bson.Serialization.Attributes;
+
+namespace Jetty3.Api.Data;
+
+// Procedures: approved operating documents (start-up, commissioning, normal operating, emergency response…) and their runs.
+// Kept in their own collections, not in the workspace document. Times are the server's (UTC).
+// Step refs contain dots ("4.3.5"), so per-step data is kept in lists with a Ref field, never as document keys.
+
+public class ProcPersonDoc
+{
+    [BsonElement("name")] public string Name { get; set; } = "";
+    [BsonElement("email")] public string Email { get; set; } = "";
+    [BsonElement("pos"), BsonIgnoreIfDefault] public string Pos { get; set; } = "";
+}
+
+public class ProcReadingDoc
+{
+    [BsonElement("label")] public string Label { get; set; } = "";
+    [BsonElement("unit")] public string Unit { get; set; } = "";
+    [BsonElement("min")] public double Min { get; set; }
+    [BsonElement("max")] public double Max { get; set; }
+}
+
+/// <summary>One step as written in the procedure. Role = panel | field | super.</summary>
+public class ProcStepDoc
+{
+    [BsonElement("ref")] public string Ref { get; set; } = "";
+    [BsonElement("section")] public string Section { get; set; } = "";
+    [BsonElement("text")] public string Text { get; set; } = "";
+    [BsonElement("role")] public string Role { get; set; } = "panel";
+    [BsonElement("caution"), BsonIgnoreIfDefault] public string Caution { get; set; } = "";
+    [BsonElement("reading"), BsonIgnoreIfNull] public ProcReadingDoc? Reading { get; set; }
+    [BsonElement("photo")] public bool Photo { get; set; }
+    [BsonElement("note")] public bool Note { get; set; }
+    /// <summary>independent check after sign-off</summary>
+    [BsonElement("verify")] public bool Verify { get; set; }
+    [BsonElement("holdPoint")] public bool HoldPoint { get; set; }
+    /// <summary>no prerequisite</summary>
+    [BsonElement("free")] public bool Free { get; set; }
+    /// <summary>prerequisite is this step instead of the one above</summary>
+    [BsonElement("after"), BsonIgnoreIfDefault] public string After { get; set; } = "";
+    [BsonElement("pid")] public bool Pid { get; set; }
+}
+
+public class ProcSectionDoc
+{
+    [BsonElement("key")] public string Key { get; set; } = "";
+    [BsonElement("title")] public string Title { get; set; } = "";
+}
+
+public class ProcHazardDoc
+{
+    [BsonElement("title")] public string Title { get; set; } = "";
+    [BsonElement("text")] public string Text { get; set; } = "";
+}
+
+public class ProcReferenceDoc
+{
+    [BsonElement("kind")] public string Kind { get; set; } = "";
+    [BsonElement("text")] public string Text { get; set; } = "";
+}
+
+/// <summary>"1–3 Overview": headings follow the company's procedure standard. Plain text.</summary>
+public class ProcOverviewDoc
+{
+    [BsonElement("purpose")] public List<string> Purpose { get; set; } = new();
+    [BsonElement("prerequisites")] public List<string> Prerequisites { get; set; } = new();
+    [BsonElement("start")] public string Start { get; set; } = "";
+    [BsonElement("end")] public string End { get; set; } = "";
+    [BsonElement("hazards")] public List<ProcHazardDoc> Hazards { get; set; } = new();
+    [BsonElement("ppe")] public string Ppe { get; set; } = "";
+    [BsonElement("references")] public List<ProcReferenceDoc> References { get; set; } = new();
+}
+
+/// <summary>A procedure revision. An approved revision is never edited: a change is a new revision.</summary>
+public class Procedure
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("workspaceId")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("code")] public string Code { get; set; } = "";
+    [BsonElement("title")] public string Title { get; set; } = "";
+    [BsonElement("type")] public string Type { get; set; } = "";
+    [BsonElement("phase")] public string Phase { get; set; } = "";
+    [BsonElement("rev")] public string Rev { get; set; } = "";
+    /// <summary>draft | in_review | approved | superseded</summary>
+    [BsonElement("status")] public string Status { get; set; } = "draft";
+    [BsonElement("statusAt")] public DateTime? StatusAt { get; set; }
+    [BsonElement("owner"), BsonIgnoreIfNull] public ProcPersonDoc? Owner { get; set; }
+    [BsonElement("author"), BsonIgnoreIfNull] public ProcPersonDoc? Author { get; set; }
+    [BsonElement("reviewer"), BsonIgnoreIfNull] public ProcPersonDoc? Reviewer { get; set; }
+    [BsonElement("editedAt")] public DateTime? EditedAt { get; set; }
+    /// <summary>yyyy-MM-dd</summary>
+    [BsonElement("nextReview"), BsonIgnoreIfDefault] public string NextReview { get; set; } = "";
+    /// <summary>the signed PDF in storedFiles ("" = none)</summary>
+    [BsonElement("signedPdf"), BsonIgnoreIfDefault] public string SignedPdf { get; set; } = "";
+    [BsonElement("prevRev"), BsonIgnoreIfDefault] public string PrevRev { get; set; } = "";
+    [BsonElement("overviewNum")] public string OverviewNum { get; set; } = "1";
+    [BsonElement("overview"), BsonIgnoreIfNull] public ProcOverviewDoc? Overview { get; set; }
+    [BsonElement("sections")] public List<ProcSectionDoc> Sections { get; set; } = new();
+    [BsonElement("steps")] public List<ProcStepDoc> Steps { get; set; } = new();
+    [BsonElement("deleted")] public bool Deleted { get; set; }
+    [BsonElement("createdAt")] public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    [BsonElement("createdBy")] public string CreatedBy { get; set; } = "";
+}
+
+public class ProcHoldDoc
+{
+    [BsonElement("reason")] public string Reason { get; set; } = "";
+    [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
+    [BsonElement("at")] public DateTime At { get; set; }
+}
+
+/// <summary>What has happened to a step in a run: done, signed (waiting for its independent check) or on hold.</summary>
+public class ProcStepState
+{
+    [BsonElement("ref")] public string Ref { get; set; } = "";
+    /// <summary>done | signed | on_hold</summary>
+    [BsonElement("status")] public string Status { get; set; } = "done";
+    [BsonElement("by"), BsonIgnoreIfNull] public ProcPersonDoc? By { get; set; }
+    [BsonElement("at")] public DateTime? At { get; set; }
+    /// <summary>recorded details as label/value pairs</summary>
+    [BsonElement("values")] public List<string[]> Values { get; set; } = new();
+    [BsonElement("hold"), BsonIgnoreIfNull] public ProcHoldDoc? Hold { get; set; }
+    [BsonElement("late")] public bool Late { get; set; }
+}
+
+/// <summary>A reading outside its limits, sent to the run's shift lead. Kept as it was answered.</summary>
+public class ProcDeviationDoc
+{
+    [BsonElement("ref")] public string Ref { get; set; } = "";
+    [BsonElement("value")] public double Value { get; set; }
+    /// <summary>pending | accepted | rejected</summary>
+    [BsonElement("status")] public string Status { get; set; } = "pending";
+    [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
+    [BsonElement("at")] public DateTime At { get; set; }
+    [BsonElement("to"), BsonIgnoreIfNull] public ProcPersonDoc? To { get; set; }
+    [BsonElement("answeredBy"), BsonIgnoreIfNull] public ProcPersonDoc? AnsweredBy { get; set; }
+    [BsonElement("answeredAt")] public DateTime? AnsweredAt { get; set; }
+    [BsonElement("reason"), BsonIgnoreIfDefault] public string Reason { get; set; } = "";
+}
+
+public class ProcHandoverDoc
+{
+    [BsonElement("id")] public string Id { get; set; } = "";
+    [BsonElement("ref")] public string Ref { get; set; } = "";
+    [BsonElement("role")] public string Role { get; set; } = "";
+    [BsonElement("from")] public ProcPersonDoc From { get; set; } = new();
+    [BsonElement("to")] public ProcPersonDoc To { get; set; } = new();
+    [BsonElement("note")] public string Note { get; set; } = "";
+    [BsonElement("value"), BsonIgnoreIfDefault] public string Value { get; set; } = "";
+    [BsonElement("at")] public DateTime At { get; set; }
+    [BsonElement("acceptedAt")] public DateTime? AcceptedAt { get; set; }
+}
+
+public class ProcPauseDoc
+{
+    [BsonElement("reason")] public string Reason { get; set; } = "";
+    [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
+    [BsonElement("at")] public DateTime At { get; set; }
+}
+
+/// <summary>One run of a procedure revision. Every change replaces the document only if Version is still the one read,
+/// so two people acting at the same moment can't overwrite each other (the second is checked again and gets a clear answer).</summary>
+public class ProcRun
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("workspaceId")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("procedureId")] public string ProcedureId { get; set; } = "";
+    /// <summary>not_started | running | paused | complete | closed_out</summary>
+    [BsonElement("state")] public string State { get; set; } = "not_started";
+    [BsonElement("startedAt")] public DateTime? StartedAt { get; set; }
+    [BsonElement("startedBy"), BsonIgnoreIfNull] public ProcPersonDoc? StartedBy { get; set; }
+    /// <summary>by step role: panel, field, super, and lead (the shift lead, who answers deviations and checks)</summary>
+    [BsonElement("crew")] public Dictionary<string, ProcPersonDoc> Crew { get; set; } = new();
+    [BsonElement("steps")] public List<ProcStepState> Steps { get; set; } = new();
+    [BsonElement("paused"), BsonIgnoreIfNull] public ProcPauseDoc? Paused { get; set; }
+    [BsonElement("devs")] public List<ProcDeviationDoc> Devs { get; set; } = new();
+    [BsonElement("handovers")] public List<ProcHandoverDoc> Handovers { get; set; } = new();
+    [BsonElement("completedAt")] public DateTime? CompletedAt { get; set; }
+    [BsonElement("closedAt")] public DateTime? ClosedAt { get; set; }
+    [BsonElement("version")] public long Version { get; set; }
+    /// <summary>client ids of the last actions, so a repeated request (bad connection) isn't done twice</summary>
+    [BsonElement("cids")] public List<string> Cids { get; set; } = new();
+}
+
+/// <summary>A comment on a step, or a one-line system note (sys: hold, resume, handover, took_over, dev_reported…).
+/// The writer may edit or delete their own comment until the step is signed off; system notes are never changed.</summary>
+public class ProcCommentDoc
+{
+    [BsonId] public string Id { get; set; } = ObjectId.GenerateNewId().ToString();
+    [BsonElement("workspaceId")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("procedureId")] public string ProcedureId { get; set; } = "";
+    [BsonElement("runId")] public string RunId { get; set; } = "";
+    [BsonElement("ref")] public string Ref { get; set; } = "";
+    [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
+    [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
+    [BsonElement("text")] public string Text { get; set; } = "";
+    [BsonElement("files")] public List<DryFile> Files { get; set; } = new();
+    [BsonElement("mentions")] public List<string> Mentions { get; set; } = new();
+    [BsonElement("sys"), BsonIgnoreIfDefault] public string Sys { get; set; } = "";
+    [BsonElement("editedAt")] public DateTime? EditedAt { get; set; }
+    [BsonElement("deleted")] public bool Deleted { get; set; }
+    [BsonElement("cid"), BsonIgnoreIfDefault] public string Cid { get; set; } = "";
+}
+
+/// <summary>The activity log: one line per action. Only ever inserted.</summary>
+public class ProcEventDoc
+{
+    [BsonId] public long Id { get; set; }
+    [BsonElement("workspaceId")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("procedureId")] public string ProcedureId { get; set; } = "";
+    [BsonElement("runId"), BsonIgnoreIfDefault] public string RunId { get; set; } = "";
+    /// <summary>start, sign, undo, comment, photo, file, comment_edit, comment_delete, hold, resume, handover, take_over,
+    /// deviation, dev_accept, dev_reject, check, send_back, read_overview</summary>
+    [BsonElement("verb")] public string Verb { get; set; } = "";
+    [BsonElement("ref"), BsonIgnoreIfDefault] public string Ref { get; set; } = "";
+    [BsonElement("by")] public string By { get; set; } = "";
+    [BsonElement("byName")] public string ByName { get; set; } = "";
+    [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
+    [BsonElement("cid"), BsonIgnoreIfDefault] public string Cid { get; set; } = "";
+    /// <summary>what was recorded (values, reason, note, the text before an edit)</summary>
+    [BsonElement("detail"), BsonIgnoreIfDefault] public string Detail { get; set; } = "";
+}
+
+/// <summary>Someone has opened the overview of a revision ("Read" in Contents).</summary>
+public class ProcReadDoc
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("workspaceId")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("procedureId")] public string ProcedureId { get; set; } = "";
+    [BsonElement("rev")] public string Rev { get; set; } = "";
+    [BsonElement("email")] public string Email { get; set; } = "";
+    [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
+    public static string Key(string procId, string rev, string email) => $"{procId}|{rev}|{email.ToLowerInvariant()}";
+}
+
+/// <summary>A workspace member's step roles (panel, field, super) and position, for the hand-over picker. Set by people who manage the workspace.</summary>
+public class ProcPersonTag
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("workspaceId")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("email")] public string Email { get; set; } = "";
+    [BsonElement("roles")] public List<string> Roles { get; set; } = new();
+    [BsonElement("pos"), BsonIgnoreIfDefault] public string Pos { get; set; } = "";
+    [BsonElement("updatedAt")] public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    [BsonElement("updatedBy")] public string UpdatedBy { get; set; } = "";
+    public static string Key(string ws, string email) => $"{ws}:{email.ToLowerInvariant()}";
+}

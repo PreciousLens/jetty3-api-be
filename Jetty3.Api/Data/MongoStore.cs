@@ -29,6 +29,12 @@ public sealed class MongoStore
     public IMongoCollection<NotificationLog> NotifyLog => _db.GetCollection<NotificationLog>("notificationLog");
     public IMongoCollection<DryCheck> DryChecks => _db.GetCollection<DryCheck>("dryRunChecks");
     public IMongoCollection<DryEvent> DryEvents => _db.GetCollection<DryEvent>("dryRunEvents");
+    public IMongoCollection<Procedure> Procedures => _db.GetCollection<Procedure>("procedures");
+    public IMongoCollection<ProcRun> ProcRuns => _db.GetCollection<ProcRun>("procRuns");
+    public IMongoCollection<ProcCommentDoc> ProcComments => _db.GetCollection<ProcCommentDoc>("procComments");
+    public IMongoCollection<ProcEventDoc> ProcEvents => _db.GetCollection<ProcEventDoc>("procEvents");
+    public IMongoCollection<ProcReadDoc> ProcReads => _db.GetCollection<ProcReadDoc>("procReads");
+    public IMongoCollection<ProcPersonTag> ProcPeople => _db.GetCollection<ProcPersonTag>("procPeople");
     private IMongoCollection<SeqCounter> Counters => _db.GetCollection<SeqCounter>("counters");
 
     public async Task PingAsync(CancellationToken ct = default) =>

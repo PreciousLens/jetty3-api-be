@@ -1,0 +1,693 @@
+using System.Globalization;
+using System.Security.Claims;
+using Jetty3.Api.Data;
+using Jetty3.Api.Services;
+using MongoDB.Driver;
+
+namespace Jetty3.Api.Endpoints;
+
+/// <summary>Procedures tab (#procedures): approved procedures and their runs, kept in their own collections.
+/// The screens send one action at a time with a client-made id (cid) and get back the procedure as the server now has it.
+/// Who may do what comes from Settings › Roles, "Procedures" (proc.see, proc.perform, proc.verify, …); a step is signed
+/// by the person assigned to its role in the run's crew. Sign-offs, holds, deviations and the activity log are never edited;
+/// times are the server's. The tab only works where the "proc" module is switched on (off by default everywhere).</summary>
+public static class ProcedureEndpoints
+{
+    private const int MaxText = 4000, MaxReason = 1000, MaxFiles = 6, KeepCids = 400, UndoSeconds = 20;
+    private const long MaxFileBytes = 15L * 1024 * 1024;
+    private static readonly string[] PermNames = { "see", "perform", "verify", "redo", "release", "closeout", "write", "own", "review", "approve" };
+    private static readonly string[] StepRoles = { "panel", "field", "super" };
+    private static readonly Dictionary<string, string> RoleLabel = new() { ["panel"] = "Panel", ["field"] = "Field", ["super"] = "Supervisor" };
+    private static int _indexes;
+
+    public record CommentBody(string? Cid, string? RunId, string? Text, string[]? Mentions, string[]? Files);
+    public record EditBody(string? Text);
+    public record SignBody(string? Cid, string? RunId, double? Value, CommentBody? Comment);
+    public record ActBody(string? Cid, string? RunId, string? Reason, string? To, string? Note, System.Text.Json.JsonElement? Value, bool? Ok, CommentBody? Comment);
+    public record CidBody(string? Cid, string? RunId);
+    public record TagBody(string[]? Roles, string? Pos);
+
+    /// <summary>The caller: role in the workspace, the procedure permissions it has, and how the caller is named.</summary>
+    private sealed record Ctx(string Role, string Ws, string Email, string Name, HashSet<string> Perms, List<string> StepRoles)
+    {
+        public bool Can(string p) => Perms.Contains(p) || Perms.Contains("admin");
+        /// <summary>sees drafts and procedures in review, not only approved ones</summary>
+        public bool Docs => Can("write") || Can("own") || Can("review") || Can("approve");
+        public ProcPersonDoc Me => new() { Name = Name, Email = Email };
+    }
+
+    private static string Clean(string? s, int max) { s = (s ?? "").Trim(); return s.Length > max ? s[..max] : s; }
+    private static bool Same(string? a, string? b) => string.Equals((a ?? "").Trim(), (b ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
+    private static IResult No(string msg) => Results.Json(new { message = msg }, statusCode: 403);
+    private static IResult Conflict(string msg) => Results.Json(new { message = msg }, statusCode: 409);
+    private static IResult Bad(string msg) => Results.BadRequest(new { message = msg });
+    private static IResult Gone(string msg = "This procedure isn't here.") => Results.NotFound(new { message = msg });
+    private static string Num(double v) => v.ToString("0.############", CultureInfo.InvariantCulture);
+    /// <summary>times in messages: Nigeria (UTC+1, no daylight saving)</summary>
+    private static string Hhmm(DateTime? t) => t == null ? "" : DateTime.SpecifyKind(t.Value, DateTimeKind.Utc).AddHours(1).ToString("HH:mm", CultureInfo.InvariantCulture);
+    private static string Utc(DateTime? t) => t == null ? "" : DateTime.SpecifyKind(t.Value, DateTimeKind.Utc).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+
+    private static async Task EnsureIndexesAsync(MongoStore db)
+    {
+        if (Interlocked.Exchange(ref _indexes, 1) == 1) return;
+        try
+        {
+            await db.Procedures.Indexes.CreateOneAsync(new CreateIndexModel<Procedure>(Builders<Procedure>.IndexKeys.Ascending(x => x.WorkspaceId)));
+            await db.ProcRuns.Indexes.CreateOneAsync(new CreateIndexModel<ProcRun>(Builders<ProcRun>.IndexKeys.Ascending(x => x.ProcedureId).Descending(x => x.StartedAt)));
+            await db.ProcComments.Indexes.CreateOneAsync(new CreateIndexModel<ProcCommentDoc>(Builders<ProcCommentDoc>.IndexKeys.Ascending(x => x.RunId).Ascending(x => x.Ref)));
+            await db.ProcComments.Indexes.CreateOneAsync(new CreateIndexModel<ProcCommentDoc>(Builders<ProcCommentDoc>.IndexKeys.Ascending(x => x.RunId).Ascending(x => x.Cid),
+                new CreateIndexOptions<ProcCommentDoc> { Unique = true, PartialFilterExpression = Builders<ProcCommentDoc>.Filter.Exists(x => x.Cid) }));
+            await db.ProcEvents.Indexes.CreateOneAsync(new CreateIndexModel<ProcEventDoc>(Builders<ProcEventDoc>.IndexKeys.Ascending(x => x.ProcedureId).Descending(x => x.At)));
+            await db.ProcPeople.Indexes.CreateOneAsync(new CreateIndexModel<ProcPersonTag>(Builders<ProcPersonTag>.IndexKeys.Ascending(x => x.WorkspaceId)));
+        }
+        catch { _indexes = 0; /* not essential: try again next time */ }
+    }
+
+    /// <summary>null = no access, or the module is off (an administrator may still look).</summary>
+    private static async Task<Ctx?> CtxAsync(MongoStore db, AccessService access, ClaimsPrincipal user, string ws)
+    {
+        var role = await access.RoleInAsync(user, ws);
+        if (role == null) return null;
+        if (role != WsRoles.Admin && !await db.Modules.Find(x => x.Id == WorkspaceModule.Key(ws, "proc")).AnyAsync()) return null;
+        var perms = new HashSet<string>();
+        if (role == WsRoles.Admin) { perms.Add("admin"); foreach (var p in PermNames) perms.Add(p); }
+        else
+        {
+            // one read for all procedure permissions (same rule as AccessService.AllowedAsync: workspace row, then "*", then the default)
+            var rows = await db.Permissions.Find(x => x.Role == role && (x.Scope == ws || x.Scope == "*") && x.Permission.StartsWith("proc.")).ToListAsync();
+            foreach (var p in PermNames)
+            {
+                var key = "proc." + p;
+                if (PermissionCatalog.Locked(key, role)) { perms.Add(p); continue; }
+                var o =rows.FirstOrDefault(x => x.Permission == key && x.Scope == ws) ?? rows.FirstOrDefault(x => x.Permission == key && x.Scope == "*");
+                if (o?.Allowed ?? PermissionCatalog.Default(key, role)) perms.Add(p);
+            }
+        }
+        if (!perms.Contains("see")) return null;
+        var email = user.Email();
+        var me = await db.Users.Find(x => x.Email == email).Project(x => new { x.DisplayName }).FirstOrDefaultAsync();
+        var (dirName, _) = PersonName.Tidy(me?.DisplayName);
+        var name = dirName.Length > 0 ? dirName : PersonName.Tidy(user.DisplayName()).Name;
+        if (name.Length == 0 || name.Contains('@')) name = AccessEndpoints.NameFromEmail(email);
+        var tag = await db.ProcPeople.Find(x => x.Id == ProcPersonTag.Key(ws, email)).FirstOrDefaultAsync();
+        return new Ctx(role, ws, email, name, perms, tag?.Roles ?? new());
+    }
+
+    /* ---------- the run's rules (the screens follow the same ones in view-rules.ts) ---------- */
+
+    private static ProcStepState? StateOf(ProcRun? r, string reff) => r?.Steps.FirstOrDefault(x => x.Ref == reff);
+    private static bool IsDone(ProcRun? r, string reff) => StateOf(r, reff)?.Status == "done";
+    private static IEnumerable<ProcStepDoc> StepsIn(Procedure p, string section) => p.Steps.Where(s => s.Section == section);
+    private static bool SectionDone(Procedure p, ProcRun? r, string key) => StepsIn(p, key).All(s => IsDone(r, s.Ref));
+
+    /// <summary>the step above, a named step, the whole previous activity (first step of an activity), or nothing (free)</summary>
+    private static bool PrereqMet(Procedure p, ProcRun r, ProcStepDoc s)
+    {
+        if (s.Free) return true;
+        if (s.After.Length > 0) return p.Steps.All(x => x.Ref != s.After) || IsDone(r, s.After);
+        var list = StepsIn(p, s.Section).ToList(); var i = list.IndexOf(s);
+        if (i > 0) return IsDone(r, list[i - 1].Ref);
+        var si = p.Sections.FindIndex(x => x.Key == s.Section);
+        return si <= 0 || SectionDone(p, r, p.Sections[si - 1].Key);
+    }
+
+    private static string? CurrentRef(Procedure p, ProcRun? r)
+    {
+        if (r == null || r.State is not ("running" or "paused")) return null;
+        var live = p.Sections.FirstOrDefault(x => !SectionDone(p, r, x.Key))?.Key;
+        if (live == null) return null;
+        return StepsIn(p, live).FirstOrDefault(s => StateOf(r, s.Ref)?.Status == "signed" || (StateOf(r, s.Ref) == null && PrereqMet(p, r, s)))?.Ref;
+    }
+
+    private static bool IsMe(Ctx c, ProcPersonDoc? x) => x != null && Same(x.Email, c.Email);
+    private static ProcPersonDoc? Assignee(ProcRun r, ProcStepDoc s) => r.Crew.GetValueOrDefault(s.Role);
+    private static bool Assigned(Ctx c, ProcRun r, ProcStepDoc s) => c.Can("perform") && IsMe(c, Assignee(r, s));
+    private static ProcHandoverDoc? PendingHandover(ProcRun r, string role) => r.Handovers.FirstOrDefault(h => h.Role == role && h.AcceptedAt == null);
+    /// <summary>answers deviations and does independent checks: the run's shift lead; with no lead, anyone on the crew who can verify</summary>
+    private static bool Reviewer(Ctx c, ProcRun r) =>
+        c.Can("verify") && (r.Crew.TryGetValue("lead", out var lead) ? IsMe(c, lead) : r.Crew.Values.Any(x => IsMe(c, x)));
+    private static string PosOf(Ctx c, ProcRun r) => r.Crew.Values.FirstOrDefault(x => IsMe(c, x))?.Pos is { Length: > 0 } pos ? pos : c.Role;
+    private static ProcPersonDoc By(Ctx c, ProcRun r) => new() { Name = c.Name, Email = c.Email, Pos = PosOf(c, r) };
+
+    /* ---------- what the screens get ---------- */
+
+    private static object Person(ProcPersonDoc? x) => x == null ? null! : x.Pos.Length > 0 ? new { name = x.Name, email = x.Email, pos = x.Pos } : new { name = x.Name, email = x.Email };
+
+    private static object Me(Ctx c) => new { email = c.Email, name = c.Name, perms = c.Perms.OrderBy(x => x).ToList(), stepRoles = c.StepRoles.Select(x => RoleLabel.GetValueOrDefault(x, x)).ToList() };
+
+    private static object Cfg(string scope) => new
+    {
+        scope,
+        types = new object[]
+        {
+            new { name = "Start-up", linksToWefs = true, reviewMonths = 36 },
+            new { name = "Commissioning", linksToWefs = true, reviewMonths = 36 },
+            new { name = "Normal operating", repeatable = true, reviewMonths = 36 },
+            new { name = "Checklist", repeatable = true, reviewMonths = 36 },
+            new { name = "Maintenance", repeatable = true, reviewMonths = 36 },
+            new { name = "Emergency response", repeatable = true, onDemand = true, practise = true, reviewMonths = 12 },
+        },
+    };
+
+    private static object? RunRow(Procedure p, ProcRun? r)
+    {
+        if (r == null) return null;
+        var done = p.Steps.Count(s => IsDone(r, s.Ref)); var at = CurrentRef(p, r);
+        var s0 = at == null ? null : p.Steps.First(s => s.Ref == at); var with = s0 == null ? null : Assignee(r, s0);
+        return new
+        {
+            id = r.Id, state = r.State, done, total = p.Steps.Count, at,
+            with = with == null ? null : new { name = with.Name, email = with.Email, role = RoleLabel.GetValueOrDefault(s0!.Role, s0.Role) },
+            completedAt = r.CompletedAt == null ? null : Utc(r.CompletedAt), closedAt = r.ClosedAt == null ? null : Utc(r.ClosedAt),
+        };
+    }
+
+    private static object Step(ProcStepDoc s) => new
+    {
+        @ref = s.Ref, section = s.Section, text = s.Text, role = s.Role,
+        caution = s.Caution.Length > 0 ? s.Caution : null,
+        reading = s.Reading == null ? null : new { label = s.Reading.Label, unit = s.Reading.Unit, min = s.Reading.Min, max = s.Reading.Max },
+        photo = s.Photo, note = s.Note, verify = s.Verify, holdPoint = s.HoldPoint, free = s.Free,
+        after = s.After.Length > 0 ? s.After : null, pid = s.Pid,
+    };
+
+    private static object Comment(ProcCommentDoc x, Ctx c) => new
+    {
+        id = x.Id, by = Person(x.By), at = Utc(x.At),
+        text = x.Text.Length > 0 ? x.Text : null,
+        files = x.Files.Count > 0 ? x.Files.Select(f => new { id = f.Id, name = f.Name, type = f.Type, size = f.Size }) : null,
+        mentions = x.Mentions.Count > 0 ? x.Mentions : null,
+        sys = x.Sys.Length > 0 ? x.Sys : null,
+        edited = x.EditedAt != null, mine = x.Sys.Length == 0 && IsMe(c, x.By),
+    };
+
+    private static async Task<object> DetailAsync(MongoStore db, Ctx c, Procedure p, ProcRun? r)
+    {
+        var tags = await db.ProcPeople.Find(x => x.WorkspaceId == c.Ws && x.Roles.Count > 0).ToListAsync();
+        var emails = tags.Select(t => t.Email).ToList();
+        var names = (await db.Users.Find(x => emails.Contains(x.Email)).Project(x => new { x.Email, x.DisplayName }).ToListAsync())
+            .ToDictionary(x => x.Email, x => PersonName.Tidy(x.DisplayName).Name, StringComparer.OrdinalIgnoreCase);
+        var comments = r == null ? new() : await db.ProcComments.Find(x => x.RunId == r.Id && !x.Deleted).SortBy(x => x.At).ToListAsync();
+        var read = await db.ProcReads.Find(x => x.Id == ProcReadDoc.Key(p.Id, p.Rev, c.Email)).AnyAsync();
+        return new
+        {
+            me = Me(c), now = Utc(DateTime.UtcNow),
+            labels = new { reviewer = "Shift lead", deviation = "Report Deviation" },
+            people = tags.Select(t => new
+            {
+                name = names.TryGetValue(t.Email, out var n) && n.Length > 0 ? n : AccessEndpoints.NameFromEmail(t.Email),
+                email = t.Email, pos = t.Pos.Length > 0 ? t.Pos : null, roles = t.Roles,
+            }),
+            overviewRead = read,
+            proc = new
+            {
+                id = p.Id, code = p.Code, title = p.Title, rev = p.Rev, type = p.Type, status = p.Status, signedPdf = p.SignedPdf.Length > 0,
+                overviewNum = p.OverviewNum, sections = p.Sections.Select(x => new { key = x.Key, title = x.Title }), steps = p.Steps.Select(Step),
+                overview = p.Overview == null ? null : new
+                {
+                    purpose = p.Overview.Purpose, prerequisites = p.Overview.Prerequisites,
+                    start = p.Overview.Start.Length > 0 ? p.Overview.Start : null, end = p.Overview.End.Length > 0 ? p.Overview.End : null,
+                    hazards = p.Overview.Hazards.Select(h => new { title = h.Title, text = h.Text }),
+                    ppe = p.Overview.Ppe.Length > 0 ? p.Overview.Ppe : null,
+                    references = p.Overview.References.Select(x => new { kind = x.Kind, text = x.Text }),
+                },
+            },
+            run = r == null ? null : new
+            {
+                id = r.Id, state = r.State, startedAt = r.StartedAt == null ? null : Utc(r.StartedAt),
+                crew = r.Crew.ToDictionary(x => x.Key, x => Person(x.Value)),
+                steps = r.Steps.ToDictionary(x => x.Ref, x => (object)new
+                {
+                    status = x.Status, by = x.By == null ? null : Person(x.By), at = x.At == null ? null : Utc(x.At),
+                    values = x.Values.Count > 0 ? x.Values : null,
+                    hold = x.Hold == null ? null : new { reason = x.Hold.Reason, by = Person(x.Hold.By), at = Utc(x.Hold.At) },
+                    late = x.Late,
+                }),
+                comments = comments.GroupBy(x => x.Ref).ToDictionary(g => g.Key, g => g.Select(x => Comment(x, c))),
+                paused = r.Paused == null ? null : new { reason = r.Paused.Reason, by = Person(r.Paused.By), at = Utc(r.Paused.At) },
+                devs = r.Devs.ToDictionary(x => x.Ref, x => (object)new
+                {
+                    value = x.Value, status = x.Status, by = Person(x.By), at = Utc(x.At), to = x.To == null ? null : Person(x.To),
+                    answeredBy = x.AnsweredBy == null ? null : Person(x.AnsweredBy), answeredAt = x.AnsweredAt == null ? null : Utc(x.AnsweredAt),
+                    reason = x.Reason.Length > 0 ? x.Reason : null,
+                }),
+                handovers = r.Handovers.Select(h => new
+                {
+                    id = h.Id, @ref = h.Ref, role = h.Role, from = Person(h.From), to = Person(h.To), note = h.Note,
+                    value = h.Value.Length > 0 ? h.Value : null, at = Utc(h.At), acceptedAt = h.AcceptedAt == null ? null : Utc(h.AcceptedAt),
+                }),
+            },
+        };
+    }
+
+    /* ---------- reading ---------- */
+
+    private static async Task<Procedure?> ProcAsync(MongoStore db, Ctx c, string id)
+    {
+        var p = await db.Procedures.Find(x => x.Id == id && x.WorkspaceId == c.Ws && !x.Deleted).FirstOrDefaultAsync();
+        return p == null || !(c.Docs || p.Status == "approved") ? null : p;
+    }
+    /// <summary>the run the screens show: the newest one</summary>
+    private static Task<ProcRun?> RunAsync(MongoStore db, string procId) =>
+        db.ProcRuns.Find(x => x.ProcedureId == procId).SortByDescending(x => x.StartedAt).ThenByDescending(x => x.Id).FirstOrDefaultAsync()!;
+
+    private static async Task<List<DryFile>?> FilesAsync(MongoStore db, Ctx c, string[]? ids)
+    {
+        var want = (ids ?? Array.Empty<string>()).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct().ToList();
+        if (want.Count == 0) return new();
+        if (want.Count > MaxFiles) return null;
+        var found = await db.Files.Find(x => want.Contains(x.Id) && x.UploadedBy == c.Email)
+            .Project(x => new DryFile { Id = x.Id, Name = x.FileName, Type = x.ContentType, Size = x.Size }).ToListAsync();
+        return found.Count == want.Count ? want.Select(id => found.First(f => f.Id == id)).ToList() : null;
+    }
+    private static bool IsPhoto(DryFile f) => f.Type.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+    private static string VerbOf(ProcCommentDoc x) => x.Files.Any(IsPhoto) ? "photo" : x.Files.Count > 0 ? "file" : "comment";
+
+    private static async Task LogAsync(MongoStore db, Ctx c, Procedure p, string runId, string verb, string reff = "", string cid = "", string detail = "", DateTime? at = null) =>
+        await db.ProcEvents.InsertOneAsync(new ProcEventDoc
+        {
+            Id = await db.NextIdAsync("procEvents"), WorkspaceId = c.Ws, ProcedureId = p.Id, RunId = runId, Verb = verb, Ref = reff,
+            By = c.Email, ByName = c.Name, At = at ?? DateTime.UtcNow, Cid = cid, Detail = detail.Length > 2000 ? detail[..2000] : detail,
+        });
+
+    /* ---------- changing a run ---------- */
+
+    /// <summary>What an action does once its checks pass: comments to add and lines for the log (written after the run is saved).</summary>
+    private sealed class Change
+    {
+        public List<ProcCommentDoc> Comments { get; } = new();
+        public List<(string Verb, string Ref, string Detail)> Log { get; } = new();
+    }
+
+    /// <summary>Reads the run, lets the action check and change it, and saves it only if nobody changed it in between
+    /// (otherwise reads it again and checks again, so the second of two simultaneous sign-offs gets "already signed off").</summary>
+    private static async Task<IResult> ChangeRunAsync(MongoStore db, Ctx c, Procedure p, string? runId, string? cid,
+        Func<ProcRun, Change, Task<IResult?>> act)
+    {
+        cid = Clean(cid, 100);
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            var r = await RunAsync(db, p.Id);
+            if (r == null) return Gone("That step isn't in this run.");
+            if (!string.IsNullOrEmpty(runId) && runId != r.Id) return Conflict("This run has changed. The page has been refreshed.");
+            if (cid.Length > 0 && r.Cids.Contains(cid)) return Results.Ok(await DetailAsync(db, c, p, r)); // a repeat of an action already done
+            var ch = new Change(); var v = r.Version;
+            var stop = await act(r, ch);
+            if (stop != null) return stop;
+            r.Version = v + 1;
+            if (cid.Length > 0) { r.Cids.Add(cid); if (r.Cids.Count > KeepCids) r.Cids.RemoveRange(0, r.Cids.Count - KeepCids); }
+            var fb = Builders<ProcRun>.Filter;
+            var same = v == 0 ? fb.Or(fb.Eq(x => x.Version, 0L), fb.Exists("version", false)) : fb.Eq(x => x.Version, v);
+            var res = await db.ProcRuns.ReplaceOneAsync(fb.And(fb.Eq(x => x.Id, r.Id), same), r);
+            if (res.ModifiedCount != 1) continue; // someone else changed the run: read it again
+            if (ch.Comments.Count > 0) await db.ProcComments.InsertManyAsync(ch.Comments);
+            foreach (var (verb, reff, detail) in ch.Log) await LogAsync(db, c, p, r.Id, verb, reff, cid, detail);
+            return Results.Ok(await DetailAsync(db, c, p, r));
+        }
+        return Conflict("Someone else changed this run at the same moment. The page has been refreshed; try again.");
+    }
+
+    private static ProcCommentDoc NewComment(Ctx c, Procedure p, ProcRun r, string reff, string text, List<DryFile> files, IEnumerable<string>? mentions, string sys = "", string cid = "") => new()
+    {
+        WorkspaceId = c.Ws, ProcedureId = p.Id, RunId = r.Id, Ref = reff, By = By(c, r), At = DateTime.UtcNow, Text = text, Files = files,
+        Mentions = (mentions ?? Array.Empty<string>()).Select(m => Clean(m, 120)).Where(m => m.Length > 0 && text.Contains("@" + m)).Distinct().Take(20).ToList(),
+        Sys = sys, Cid = cid,
+    };
+
+    /// <summary>the comment box sent with an action (hold, hand over, deviation, sign): checked, then added with it</summary>
+    private static async Task<(ProcCommentDoc? Doc, IResult? Err)> BoxAsync(MongoStore db, Ctx c, Procedure p, ProcRun r, string reff, CommentBody? b)
+    {
+        if (b == null) return (null, null);
+        var text = Clean(b.Text, MaxText); var files = await FilesAsync(db, c, b.Files);
+        if (files == null) return (null, Bad($"Attach up to {MaxFiles} files you uploaded."));
+        if (text.Length == 0 && files.Count == 0) return (null, null);
+        return (NewComment(c, p, r, reff, text, files, b.Mentions), null);
+    }
+
+    private static string StepState(ProcStepState st) => st.Status == "on_hold" ? "on hold" : "signed off";
+
+    public static void MapProcedureEndpoints(this IEndpointRouteBuilder app)
+    {
+        var g = app.MapGroup("/api/workspaces/{ws}/procedures").RequireAuthorization();
+
+        // the list: everyone sees approved procedures; people who write, own, review or approve also see drafts and reviews
+        g.MapGet("", async (string ws, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws);
+            if (c == null) return No("Procedures aren't available to you in this workspace.");
+            await EnsureIndexesAsync(db);
+            var procs = await db.Procedures.Find(x => x.WorkspaceId == ws && !x.Deleted).ToListAsync();
+            if (!c.Docs) procs = procs.Where(x => x.Status == "approved").ToList();
+            var ids = procs.Select(x => x.Id).ToList();
+            var runs = (await db.ProcRuns.Find(x => ids.Contains(x.ProcedureId)).ToListAsync())
+                .GroupBy(x => x.ProcedureId).ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.StartedAt).ThenByDescending(x => x.Id).First());
+            var wsName = ws == Ws.Jetty3 ? "Jetty 3" : (await db.Workspaces.Find(x => x.Id == ws).Project(x => x.Name).FirstOrDefaultAsync()) ?? "";
+            http.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Ok(new
+            {
+                me = Me(c), cfg = Cfg(wsName), now = Utc(DateTime.UtcNow),
+                rows = procs.Select(p => new
+                {
+                    id = p.Id, code = p.Code, title = p.Title, type = p.Type, phase = p.Phase.Length > 0 ? p.Phase : null, rev = p.Rev, status = p.Status,
+                    statusAt = p.StatusAt == null ? null : Utc(p.StatusAt), steps = p.Steps.Count,
+                    owner = p.Owner == null ? null : Person(p.Owner), author = p.Author == null ? null : Person(p.Author), reviewer = p.Reviewer == null ? null : Person(p.Reviewer),
+                    editedAt = p.EditedAt == null ? null : Utc(p.EditedAt), nextReview = p.NextReview.Length > 0 ? p.NextReview : null,
+                    signedPdf = p.SignedPdf.Length > 0, prevRev = p.PrevRev.Length > 0 ? p.PrevRev : null,
+                    run = RunRow(p, runs.GetValueOrDefault(p.Id)),
+                }),
+            });
+        });
+
+        g.MapGet("/{id}", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
+            var p = await ProcAsync(db, c, id); if (p == null) return Gone();
+            http.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Ok(await DetailAsync(db, c, p, await RunAsync(db, p.Id)));
+        });
+
+        // the activity log, newest first
+        g.MapGet("/{id}/activity", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
+            var p = await ProcAsync(db, c, id); if (p == null) return Gone();
+            var ev = await db.ProcEvents.Find(x => x.ProcedureId == p.Id && x.WorkspaceId == ws).SortByDescending(x => x.At).ThenByDescending(x => x.Id).Limit(2000).ToListAsync();
+            http.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Ok(new { events = ev.Select(e => new { id = e.Id.ToString(CultureInfo.InvariantCulture), at = Utc(e.At), by = new { name = e.ByName, email = e.By }, verb = e.Verb, @ref = e.Ref.Length > 0 ? e.Ref : null }) });
+        });
+
+        // "I have read the overview" (once per person and revision)
+        g.MapPost("/{id}/overview/read", async (string ws, string id, CidBody req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
+            var p = await ProcAsync(db, c, id); if (p == null) return Gone();
+            var key = ProcReadDoc.Key(p.Id, p.Rev, c.Email);
+            if (!await db.ProcReads.Find(x => x.Id == key).AnyAsync())
+            {
+                try
+                {
+                    await db.ProcReads.InsertOneAsync(new ProcReadDoc { Id = key, WorkspaceId = ws, ProcedureId = p.Id, Rev = p.Rev, Email = c.Email });
+                    var r0 = await RunAsync(db, p.Id);
+                    await LogAsync(db, c, p, r0?.Id ?? "", "read_overview", cid: Clean(req.Cid, 100));
+                }
+                catch (MongoWriteException e) when (e.WriteError.Category == ServerErrorCategory.DuplicateKey) { /* read twice at the same moment */ }
+            }
+            return Results.Ok(await DetailAsync(db, c, p, await RunAsync(db, p.Id)));
+        });
+
+        // a photo or file for a comment (read back through GET /api/files/{id})
+        g.MapPost("/files", async (string ws, HttpRequest request, MongoStore db, AccessService access) =>
+        {
+            var c = await CtxAsync(db, access, request.HttpContext.User, ws); if (c == null) return No("Not allowed");
+            if (!c.Can("perform") && !c.Can("verify")) return No("You can't add files to procedures.");
+            if (!request.HasFormContentType) return Bad("Send the file as multipart/form-data");
+            var form = await request.ReadFormAsync();
+            var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+            if (file == null || file.Length == 0) return Bad("No file");
+            if (file.Length > MaxFileBytes) return Bad($"{Path.GetFileName(file.FileName)} is over 15 MB");
+            using var ms = new MemoryStream();
+            await file.CopyToAsync(ms);
+            var f = new StoredFile
+            {
+                FileName = Clean(Path.GetFileName(file.FileName), 200),
+                ContentType = string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType,
+                Size = file.Length, Data = ms.ToArray(), UploadedBy = c.Email,
+            };
+            if (f.FileName.Length == 0) f.FileName = "file";
+            await db.Files.InsertOneAsync(f);
+            return Results.Ok(new { id = f.Id, name = f.FileName, type = f.ContentType, size = f.Size });
+        }).DisableAntiforgery();
+
+        // step roles and position of a workspace member (for the hand-over picker): people who manage the workspace
+        g.MapPut("/people/{email}", async (string ws, string email, TagBody req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            if (!await access.AllowedAsync(http.User, ws, "ws.0")) return No("Only people who manage the workspace can set step roles.");
+            if (await CtxAsync(db, access, http.User, ws) == null) return No("Procedures aren't switched on in this workspace.");
+            var known = email.Trim().ToLowerInvariant();
+            if (!await db.Users.Find(x => x.Email == known).AnyAsync() && !await db.Members.Find(x => x.WorkspaceId == ws && x.Email == known).AnyAsync()) return Bad("That person isn't known here.");
+            email = Clean(email, 200).ToLowerInvariant(); if (!email.Contains('@')) return Bad("Unknown person");
+            var roles = (req.Roles ?? Array.Empty<string>()).Select(x => (x ?? "").Trim().ToLowerInvariant()).Where(StepRoles.Contains).Distinct().ToList();
+            var t = new ProcPersonTag { Id = ProcPersonTag.Key(ws, email), WorkspaceId = ws, Email = email, Roles = roles, Pos = Clean(req.Pos, 80), UpdatedBy = http.User.Email() };
+            await db.ProcPeople.ReplaceOneAsync(x => x.Id == t.Id, t, new ReplaceOptions { IsUpsert = true });
+            await access.AuditAsync(http.User, ws, "proc.people", $"{email}: {(roles.Count > 0 ? string.Join(", ", roles) : "no step roles")}");
+            return Results.Ok(new { email, roles, pos = t.Pos });
+        });
+
+        /* ---- comments ---- */
+
+        g.MapPost("/{id}/steps/{reff}/comments", async (string ws, string id, string reff, CommentBody req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+            var p = await ProcAsync(db, c, id); if (p == null || p.Status != "approved") return Gone();
+            var r = await RunAsync(db, p.Id); var s = p.Steps.FirstOrDefault(x => x.Ref == reff);
+            if (r == null || s == null) return Gone("That step isn't in this run.");
+            if (!string.IsNullOrEmpty(req.RunId) && req.RunId != r.Id) return Conflict("This run has changed. The page has been refreshed.");
+            var cid = Clean(req.Cid, 100);
+            if (cid.Length > 0 && await db.ProcComments.Find(x => x.RunId == r.Id && x.Cid == cid).AnyAsync()) return Results.Ok(await DetailAsync(db, c, p, r));
+            if (!(c.Can("perform") || c.Can("verify")) || r.State is not ("running" or "paused")) return No("You can't comment on this run.");
+            if (StateOf(r, reff)?.Status is "done" or "signed") return Conflict($"{reff} is signed off. Its comments can't be changed now.");
+            var text = Clean(req.Text, MaxText); var files = await FilesAsync(db, c, req.Files);
+            if (files == null) return Bad($"Attach up to {MaxFiles} files you uploaded.");
+            if (text.Length == 0 && files.Count == 0) return Bad("Write a comment first.");
+            var doc = NewComment(c, p, r, reff, text, files, req.Mentions, cid: cid);
+            try { await db.ProcComments.InsertOneAsync(doc); }
+            catch (MongoWriteException e) when (e.WriteError.Category == ServerErrorCategory.DuplicateKey) { return Results.Ok(await DetailAsync(db, c, p, r)); } // the same comment sent twice at once
+            await LogAsync(db, c, p, r.Id, VerbOf(doc), reff, cid);
+            return Results.Ok(await DetailAsync(db, c, p, r));
+        });
+
+        // edit or delete your own comment, until the step is signed off (the log keeps what it said before)
+        async Task<IResult> OwnComment(string ws, string id, string reff, string cmt, string? text, bool delete, MongoStore db, AccessService access, HttpContext http)
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+            var p = await ProcAsync(db, c, id); if (p == null) return Gone();
+            var r = await RunAsync(db, p.Id); if (r == null) return Gone("That step isn't in this run.");
+            if (!(c.Can("perform") || c.Can("verify")) || r.State is not ("running" or "paused")) return No("You can't change comments on this run.");
+            var x = await db.ProcComments.Find(y => y.Id == cmt && y.RunId == r.Id && y.Ref == reff && !y.Deleted).FirstOrDefaultAsync();
+            if (x == null || x.Sys.Length > 0) return Gone("That comment is no longer there.");
+            if (!IsMe(c, x.By)) return No("Only the person who wrote a comment can change it.");
+            if (StateOf(r, reff)?.Status is "done" or "signed") return Conflict($"{reff} is signed off. Its comments can't be changed now.");
+            if (delete)
+            {
+                await db.ProcComments.UpdateOneAsync(y => y.Id == x.Id, Builders<ProcCommentDoc>.Update.Set(y => y.Deleted, true));
+                await LogAsync(db, c, p, r.Id, "comment_delete", reff, detail: x.Text);
+            }
+            else
+            {
+                var t = Clean(text, MaxText);
+                if (t.Length == 0 && x.Files.Count == 0) return Bad("A comment can't be empty.");
+                if (t != x.Text)
+                {
+                    await db.ProcComments.UpdateOneAsync(y => y.Id == x.Id, Builders<ProcCommentDoc>.Update.Set(y => y.Text, t).Set(y => y.EditedAt, DateTime.UtcNow));
+                    await LogAsync(db, c, p, r.Id, "comment_edit", reff, detail: x.Text);
+                }
+            }
+            return Results.Ok(await DetailAsync(db, c, p, r));
+        }
+        g.MapPut("/{id}/steps/{reff}/comments/{cmt}", (string ws, string id, string reff, string cmt, EditBody req, MongoStore db, AccessService access, HttpContext http) =>
+            OwnComment(ws, id, reff, cmt, req.Text, false, db, access, http));
+        g.MapDelete("/{id}/steps/{reff}/comments/{cmt}", (string ws, string id, string reff, string cmt, MongoStore db, AccessService access, HttpContext http) =>
+            OwnComment(ws, id, reff, cmt, null, true, db, access, http));
+
+        /* ---- sign off and undo ---- */
+
+        g.MapPost("/{id}/steps/{reff}/sign", async (string ws, string id, string reff, SignBody req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+            var p = await ProcAsync(db, c, id); if (p == null || p.Status != "approved") return Gone();
+            var s = p.Steps.FirstOrDefault(x => x.Ref == reff); if (s == null) return Gone("That step isn't in this run.");
+            return await ChangeRunAsync(db, c, p, req.RunId, req.Cid, async (r, ch) =>
+            {
+                var who = Assignee(r, s);
+                if (!Assigned(c, r, s)) return No($"Only {who?.Name ?? "the assigned operator"} can sign off {reff}.");
+                if (r.State != "running") return Conflict($"The run is {r.State.Replace('_', ' ')}. Steps can be signed off once it is running.");
+                var st = StateOf(r, reff);
+                if (st != null) return Conflict(st.Status == "on_hold" ? $"{reff} is on hold." : $"{reff} was already signed off by {st.By?.Name} at {Hhmm(st.At)}.");
+                if (PendingHandover(r, s.Role) is { } ph) return Conflict($"{reff} is being handed over to {ph.To.Name}.");
+                if (!PrereqMet(p, r, s)) return Conflict($"{reff} can't be signed off yet: the step before it isn't done.");
+                var values = new List<string[]>();
+                if (s.Reading is { } rd)
+                {
+                    if (req.Value is not { } v || double.IsNaN(v) || double.IsInfinity(v)) return Bad("Enter a value to sign off.");
+                    var dv = r.Devs.FirstOrDefault(x => x.Ref == reff); var outOf = v < rd.Min || v > rd.Max;
+                    if (outOf && dv != null && dv.Value == v && dv.Status == "pending") return Conflict("The deviation for this value hasn't been answered yet.");
+                    if (outOf && !(dv != null && dv.Value == v && dv.Status == "accepted"))
+                        return Bad($"{Num(v)} {rd.Unit} is outside the limit of {Num(rd.Min)} to {Num(rd.Max)} {rd.Unit}.");
+                    values.Add(new[] { rd.Label, $"{Num(v)} {rd.Unit} (limit {Num(rd.Min)} to {Num(rd.Max)})" });
+                    if (outOf) values.Add(new[] { "Deviation", $"Accepted by {dv!.AnsweredBy?.Name}, shift lead · {Hhmm(dv.AnsweredAt)}" });
+                }
+                var (box, err) = await BoxAsync(db, c, p, r, reff, req.Comment); if (err != null) return err;
+                if (s.Photo || s.Note)
+                {
+                    var mine = await db.ProcComments.Find(x => x.RunId == r.Id && x.Ref == reff && !x.Deleted && x.By.Email == c.Email).ToListAsync();
+                    mine = mine.Where(x => x.Sys.Length == 0).ToList(); // ordinary comments have no "sys" field stored
+                    if (box != null) mine.Add(box);
+                    if (s.Photo && !mine.Any(x => x.Files.Any(IsPhoto))) return Bad("Add a photo to sign off.");
+                    if (s.Note && !mine.Any(x => x.Text.Length > 0)) return Bad("Add a comment to sign off.");
+                }
+                if (box != null) { ch.Comments.Add(box); ch.Log.Add((VerbOf(box), reff, "")); }
+                r.Steps.Add(new ProcStepState { Ref = reff, Status = s.Verify ? "signed" : "done", By = c.Me, At = DateTime.UtcNow, Values = values });
+                ch.Log.Add(("sign", reff, string.Join("; ", values.Select(x => $"{x[0]}: {x[1]}"))));
+                return null;
+            });
+        });
+
+        g.MapPost("/{id}/steps/{reff}/undo", async (string ws, string id, string reff, CidBody req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+            var p = await ProcAsync(db, c, id); if (p == null) return Gone();
+            return await ChangeRunAsync(db, c, p, req.RunId, req.Cid, (r, ch) =>
+            {
+                var st = StateOf(r, reff);
+                if (st == null || !IsMe(c, st.By) || st.Status is not ("done" or "signed")) return Task.FromResult<IResult?>(Conflict($"{reff} can't be undone."));
+                if (st.At == null || (DateTime.UtcNow - st.At.Value).TotalSeconds > UndoSeconds) return Task.FromResult<IResult?>(Conflict("It's too late to undo that sign-off."));
+                if (r.Steps.Any(x => x.Ref != reff && x.At != null && x.At > st.At)) return Task.FromResult<IResult?>(Conflict($"Another step has been signed off since {reff}, so it can't be undone here."));
+                r.Steps.Remove(st);
+                ch.Log.Add(("undo", reff, ""));
+                return Task.FromResult<IResult?>(null);
+            });
+        });
+
+        /* ---- hold, resume, hand over, deviation, independent check ---- */
+
+        g.MapPost("/{id}/steps/{reff}/{kind:regex(^(hold|resume|handover|deviation|check)$)}", (string ws, string id, string reff, string kind, ActBody req, MongoStore db, AccessService access, HttpContext http) =>
+            StepActAsync(ws, id, reff, kind, req, db, access, http));
+        g.MapPost("/{id}/steps/{reff}/deviation/answer", (string ws, string id, string reff, ActBody req, MongoStore db, AccessService access, HttpContext http) =>
+            StepActAsync(ws, id, reff, "answer", req, db, access, http));
+
+        g.MapPost("/{id}/handovers/{hid}/accept", async (string ws, string id, string hid, CidBody req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+            var p = await ProcAsync(db, c, id); if (p == null || p.Status != "approved") return Gone();
+            return await ChangeRunAsync(db, c, p, req.RunId, req.Cid, (r, ch) =>
+            {
+                var h = r.Handovers.FirstOrDefault(x => x.Id == hid);
+                if (h == null) return Task.FromResult<IResult?>(Gone("That hand over isn't there."));
+                if (h.AcceptedAt != null) return Task.FromResult<IResult?>(Conflict($"{h.Ref} has already been taken over."));
+                if (!IsMe(c, h.To)) return Task.FromResult<IResult?>(No($"This hand over is for {h.To.Name}."));
+                if (!c.Can("perform")) return Task.FromResult<IResult?>(No("You can't do steps on this run."));
+                r.Crew[h.Role] = new ProcPersonDoc { Name = h.To.Name, Email = h.To.Email, Pos = h.To.Pos };
+                h.AcceptedAt = DateTime.UtcNow;
+                ch.Comments.Add(NewComment(c, p, r, h.Ref, $"Took over from {h.From.Name}", new(), null, "took_over"));
+                ch.Log.Add(("take_over", h.Ref, h.From.Email));
+                return Task.FromResult<IResult?>(null);
+            });
+        });
+    }
+
+    private static async Task<IResult> StepActAsync(string ws, string id, string reff, string kind, ActBody req, MongoStore db, AccessService access, HttpContext http)
+    {
+        var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+        var p = await ProcAsync(db, c, id); if (p == null || p.Status != "approved") return Gone();
+        var s = p.Steps.FirstOrDefault(x => x.Ref == reff); if (s == null) return Gone("That step isn't in this run.");
+        var reason = Clean(req.Reason, MaxReason);
+        return await ChangeRunAsync(db, c, p, req.RunId, req.Cid, async (r, ch) =>
+        {
+            if (r.State is not ("running" or "paused")) return Conflict("The run isn't going.");
+            var st = StateOf(r, reff); var rd = s.Reading;
+            r.Crew.TryGetValue("lead", out var lead);
+            string notLead = $"Only {(lead != null ? $"{lead.Name} (shift lead)" : "someone on the crew who can verify")} can answer this.";
+            void Sys(string k, string text, string verb, string detail = "") { ch.Comments.Add(NewComment(c, p, r, reff, text, new(), null, k)); ch.Log.Add((verb, reff, detail)); }
+            async Task<IResult?> Box()
+            {
+                var (box, err) = await BoxAsync(db, c, p, r, reff, req.Comment); if (err != null) return err;
+                if (box != null) { ch.Comments.Add(box); ch.Log.Add((VerbOf(box), reff, "")); }
+                return null;
+            }
+            switch (kind)
+            {
+                case "hold":
+                {
+                    if (!Assigned(c, r, s) || PendingHandover(r, s.Role) != null) return No($"Only the operator doing {reff} can put it on hold.");
+                    if (st != null) return Conflict($"{reff} is already {StepState(st)}.");
+                    if (reason.Length == 0) return Bad("Give a reason for the hold.");
+                    if (await Box() is { } e) return e;
+                    r.Steps.Add(new ProcStepState { Ref = reff, Status = "on_hold", Hold = new ProcHoldDoc { Reason = reason, By = c.Me, At = DateTime.UtcNow } });
+                    Sys("hold", $"Put on hold: {reason}", "hold", reason);
+                    return null;
+                }
+                case "resume":
+                {
+                    if (!(c.Can("perform") || c.Can("verify"))) return No("You can't resume steps on this run.");
+                    if (st?.Status != "on_hold") return Conflict($"{reff} isn't on hold.");
+                    r.Steps.Remove(st);
+                    Sys("resume", "Resumed after hold", "resume");
+                    return null;
+                }
+                case "handover":
+                {
+                    if (!Assigned(c, r, s)) return No($"Only the operator doing {reff} can hand it over.");
+                    if (st != null) return Conflict($"{reff} is already {StepState(st)}.");
+                    if (PendingHandover(r, s.Role) != null) return Conflict($"{reff} is already being handed over.");
+                    var note = Clean(req.Note, MaxText);
+                    if (note.Length == 0) return Bad("Write a note for whoever takes over.");
+                    var toEmail = Clean(req.To, 200).ToLowerInvariant();
+                    var tag = toEmail.Length == 0 || Same(toEmail, c.Email) ? null : await db.ProcPeople.Find(x => x.Id == ProcPersonTag.Key(c.Ws, toEmail)).FirstOrDefaultAsync();
+                    if (tag == null || !tag.Roles.Contains(s.Role)) return Bad("Pick who takes over.");
+                    var u = await db.Users.Find(x => x.Email == toEmail).Project(x => new { x.DisplayName }).FirstOrDefaultAsync();
+                    var toName = PersonName.Tidy(u?.DisplayName).Name; if (toName.Length == 0) toName = AccessEndpoints.NameFromEmail(toEmail);
+                    if (await Box() is { } e) return e;
+                    var value = req.Value is { } jv ? (jv.ValueKind == System.Text.Json.JsonValueKind.String ? jv.GetString() : jv.ValueKind == System.Text.Json.JsonValueKind.Number ? jv.GetRawText() : "") : "";
+                    r.Handovers.Add(new ProcHandoverDoc
+                    {
+                        Id = "h" + Guid.NewGuid().ToString("N")[..12], Ref = reff, Role = s.Role, From = c.Me,
+                        To = new ProcPersonDoc { Name = toName, Email = toEmail, Pos = tag.Pos }, Note = note, Value = Clean(value, 40), At = DateTime.UtcNow,
+                    });
+                    Sys("handover", $"Handed over to {toName}: {note}", "handover", toEmail);
+                    return null;
+                }
+                case "deviation":
+                {
+                    if (!Assigned(c, r, s) || PendingHandover(r, s.Role) != null) return No($"Only the operator doing {reff} can report a deviation.");
+                    if (st != null) return Conflict($"{reff} is already {StepState(st)}.");
+                    if (rd == null || req.Value is not { ValueKind: System.Text.Json.JsonValueKind.Number } jv || !jv.TryGetDouble(out var v) || double.IsNaN(v) || double.IsInfinity(v))
+                        return Bad("Enter the reading first.");
+                    if (v >= rd.Min && v <= rd.Max) return Bad($"{Num(v)} {rd.Unit} is within the limit. No deviation needed.");
+                    var cur = r.Devs.FirstOrDefault(x => x.Ref == reff);
+                    if (cur != null && cur.Value == v && cur.Status == "pending") return Results.Ok(await DetailAsync(db, c, p, r));
+                    if (await Box() is { } e) return e;
+                    if (cur != null) r.Devs.Remove(cur); // a new value replaces an answered one; the log keeps both
+                    r.Devs.Add(new ProcDeviationDoc { Ref = reff, Value = v, Status = "pending", By = c.Me, At = DateTime.UtcNow, To = lead == null ? null : new ProcPersonDoc { Name = lead.Name, Email = lead.Email } });
+                    Sys("dev_reported", $"Deviation reported: {Num(v)} {rd.Unit} against a limit of {Num(rd.Min)} to {Num(rd.Max)} {rd.Unit}", "deviation", Num(v));
+                    return null;
+                }
+                case "answer":
+                {
+                    if (!Reviewer(c, r)) return No(notLead);
+                    var dv = r.Devs.FirstOrDefault(x => x.Ref == reff);
+                    if (dv == null || dv.Status != "pending") return Conflict("That deviation has already been answered.");
+                    if (req.Ok == true)
+                    {
+                        dv.Status = "accepted"; dv.AnsweredBy = c.Me; dv.AnsweredAt = DateTime.UtcNow;
+                        Sys("dev_accepted", $"Deviation accepted: {Num(dv.Value)} {rd?.Unit}".Trim(), "dev_accept", Num(dv.Value));
+                        return null;
+                    }
+                    if (reason.Length == 0) return Bad("Say why it isn't accepted.");
+                    dv.Status = "rejected"; dv.AnsweredBy = c.Me; dv.AnsweredAt = DateTime.UtcNow; dv.Reason = reason;
+                    if (st == null) r.Steps.Add(new ProcStepState { Ref = reff, Status = "on_hold", Hold = new ProcHoldDoc { Reason = $"Deviation not accepted: {reason}", By = c.Me, At = DateTime.UtcNow } });
+                    Sys("dev_rejected", $"Deviation not accepted: {reason}", "dev_reject", reason);
+                    return null;
+                }
+                case "check":
+                {
+                    if (!Reviewer(c, r)) return No(notLead);
+                    if (r.State != "running") return Conflict("The run is paused. Checks can be confirmed once it is running.");
+                    if (st?.Status != "signed") return Conflict($"{reff} isn't waiting for a check.");
+                    if (IsMe(c, st.By)) return No("The independent check can't be done by the person who signed the step.");
+                    if (req.Ok == true)
+                    {
+                        st.Status = "done";
+                        st.Values.Add(new[] { "Independent check", $"{c.Name}, {PosOf(c, r).ToLowerInvariant()} · {Hhmm(DateTime.UtcNow)}" });
+                        Sys("checked", "Independent check confirmed", "check");
+                        return null;
+                    }
+                    if (reason.Length == 0) return Bad("Say what needs doing again.");
+                    r.Steps.Remove(st);
+                    Sys("sent_back", $"Sent back to {st.By?.Name}: {reason}", "send_back", reason);
+                    return null;
+                }
+            }
+            return Results.StatusCode(405);
+        });
+    }
+}

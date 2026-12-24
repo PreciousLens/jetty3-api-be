@@ -17,7 +17,7 @@ public static partial class ProcedureEndpoints
     public record EdFileB(string? Id, string? Name, string? Type, long? Size);
     public record EdPicB(EdFileB? File, string? Cap);
     public record EdStepB(string? Id, string? Text, string[]? Roles, string? Other, string? Info, EdNoteB[]? Notes, EdReadingB? Reading, bool? Photo, bool? Comment,
-        bool? HoldPoint, bool? Verify, string? Starts, string[][]? Table, EdPicB[]? Pics, EdFileB[]? Files, string[]? Links, string? Flag, bool? Pid, bool? RvDel = null);
+        bool? HoldPoint, bool? Verify, string? Starts, string[][]? Table, EdPicB[]? Pics, EdFileB[]? Files, string[]? Links, string? Flag, bool? Pid, bool? RvDel = null, string? Saved = null);
     public record EdSectionB(string? Id, string? Ch, string? Title, string[]? Init, string[]? Fin, EdStepB[]? Steps);
     public record EdOverviewB(string? Summary, string? Purpose, string[]? Prereq, string? Start, string? End, string[]? Haz, string[]? Refs, string? Ppe);
     public record EdDocB(string? OverviewNum, EdOverviewB? Overview, EdSectionB[]? Sections);
@@ -90,6 +90,7 @@ public static partial class ProcedureEndpoints
             },
             gates = p.Route == "approved" ? GatesJson(c, p) : null,
             dismissed = p.CheckDismissed,
+            field = CanEdit(c, p) ? await FieldJsonAsync(db, p) : null,
             doc = DocJson(p),
         };
     }
@@ -121,6 +122,7 @@ public static partial class ProcedureEndpoints
                         table = x.Table, pics = (x.Pics ?? new()).Select(pc => new { file = FileJson(pc.File), cap = pc.Cap }),
                         files = (x.Files ?? new()).Select(FileJson), links = x.Links ?? new(),
                         flag = x.Flag.Length > 0 ? x.Flag : null, pid = x.Pid,
+                        saved = x.Saved.Length > 0 ? x.Saved : null, savedName = x.Saved.Length > 0 ? x.SavedName : null,
                     }),
                 }),
             };
@@ -140,7 +142,7 @@ public static partial class ProcedureEndpoints
                     x.Reading == null ? null : new EdReadingB(x.Reading.Label, x.Reading.Unit, x.Reading.NoMin ? null : x.Reading.Min, x.Reading.NoMax ? null : x.Reading.Max),
                     x.Photo, x.Note, x.HoldPoint, x.Verify, x.Free ? "none" : x.After.Length > 0 && idOfRef.TryGetValue(x.After, out var a) ? a : "prev",
                     x.Table?.Select(r => r.ToArray()).ToArray(), (x.Pics ?? new()).Select(pc => new EdPicB(F(pc.File), pc.Cap)).ToArray(),
-                    (x.Files ?? new()).Select(F).ToArray(), (x.Links ?? new()).ToArray(), x.Flag, x.Pid)).ToArray())).ToArray());
+                    (x.Files ?? new()).Select(F).ToArray(), (x.Links ?? new()).ToArray(), x.Flag, x.Pid, null, x.Saved)).ToArray())).ToArray());
     }
 
     /// <summary>the files a draft already has, by id</summary>
@@ -170,6 +172,7 @@ public static partial class ProcedureEndpoints
         foreach (var f in fresh) had[f.Id] = f;
         var (err, secs, steps, ov) = Build(p, d, had);
         if (err != null) return Bad(err);
+        await SavedNamesAsync(db, c, steps);
         var title = Clean(req.Title, 200); if (title.Length == 0) title = p.Title;
         var on = Clean(d.OverviewNum, 12); if (on.Length == 0) on = p.OverviewNum;
         var now = DateTime.UtcNow;
@@ -236,7 +239,10 @@ public static partial class ProcedureEndpoints
                         .Select(z => new ProcPicDoc { File = z.F!, Cap = z.Cap }).ToList(),
                     Files = (x.Files ?? Array.Empty<EdFileB>()).Select(z => FileOf(z?.Id)).Where(z => z != null).Take(MaxStepFiles).Select(z => z!).ToList(),
                     Links = (x.Links ?? Array.Empty<string>()).Select(z => Clean(z, 2000)).Where(z => z.Length == 0 || !SchemeRe.IsMatch(z) || z.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || z.StartsWith("https://", StringComparison.OrdinalIgnoreCase)).Take(MaxLinks).ToList(),
+                    // the saved step it came from: kept with its name; a new link is named from the library when the editor saves
+                    Saved = IdRe.IsMatch(Clean(x.Saved, 60)) ? Clean(x.Saved, 60) : "",
                 };
+                st.SavedName = was != null && st.Saved.Length > 0 && was.Saved == st.Saved ? was.SavedName : "";
                 steps.Add(st); refOf[sid] = r; starts.Add((st, Clean(x.Starts, 60)));
             }
         }

@@ -75,6 +75,9 @@ public class ProcStepDoc
     [BsonElement("pics"), BsonIgnoreIfNull] public List<ProcPicDoc>? Pics { get; set; }
     [BsonElement("files"), BsonIgnoreIfNull] public List<DryFile>? Files { get; set; }
     [BsonElement("links"), BsonIgnoreIfNull] public List<string>? Links { get; set; }
+    /// <summary>the saved step it was made from (brief 9.4: "Saved step · name"); "" = a step of its own</summary>
+    [BsonElement("saved"), BsonIgnoreIfDefault] public string Saved { get; set; } = "";
+    [BsonElement("savedName"), BsonIgnoreIfDefault] public string SavedName { get; set; } = "";
 }
 
 public class ProcSectionDoc
@@ -199,6 +202,36 @@ public class Procedure
     // ---- the procedure checker ----
     /// <summary>keys of the checker's findings the author dismissed, so they stay dismissed when it checks again</summary>
     [BsonElement("checkDismissed")] public List<string> CheckDismissed { get; set; } = new();
+
+    // ---- feedback from the field ----
+    /// <summary>run comments from the previous revision the author has added as a note or dismissed</summary>
+    [BsonElement("fieldDone")] public List<ProcFieldDoneDoc> FieldDone { get; set; } = new();
+}
+
+/// <summary>A run comment from the previous revision that the author has handled. State: used (added as a note) | dismissed.</summary>
+public class ProcFieldDoneDoc
+{
+    [BsonElement("id")] public string Id { get; set; } = "";
+    [BsonElement("state")] public string State { get; set; } = "";
+}
+
+/// <summary>A reusable step (brief 9.4 "Saved steps"): offered in the editor as a match for a new step's wording.
+/// Procedures that use it point to it from the step (ProcStepDoc.Saved); how many do is counted, not stored.</summary>
+public class ProcSavedStep
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("workspaceId")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("name")] public string Name { get; set; } = "";
+    [BsonElement("text")] public string Text { get; set; } = "";
+    [BsonElement("roles")] public List<string> Roles { get; set; } = new();
+    [BsonElement("other"), BsonIgnoreIfDefault] public string Other { get; set; } = "";
+    [BsonElement("info"), BsonIgnoreIfDefault] public string Info { get; set; } = "";
+    [BsonElement("reading"), BsonIgnoreIfNull] public ProcReadingDoc? Reading { get; set; }
+    [BsonElement("by"), BsonIgnoreIfNull] public ProcPersonDoc? By { get; set; }
+    [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
+    [BsonElement("deleted")] public bool Deleted { get; set; }
+    /// <summary>the client id of the request that created it, so a repeated request doesn't create a second one</summary>
+    [BsonElement("cid"), BsonIgnoreIfDefault] public string Cid { get; set; } = "";
 }
 
 /// <summary>One check gate of an approved import. Kind: importer | person. State: pending | confirmed.</summary>

@@ -131,7 +131,7 @@ public static partial class ProcedureEndpoints
             var steps = secs[si].Steps!.ToArray(); var x = steps[ix];
             switch (field)
             {
-                case "text": x = x with { Text = V<string>() }; break;
+                case "text": { var nt = V<string>(); x = x with { Text = nt, Saved = nt == x.Text ? x.Saved : null }; break; } // new wording: no longer the saved step
                 case "info": x = x with { Info = V<string>() }; break;
                 case "notes": x = x with { Notes = V<EdNoteB[]>() }; break;
                 case "reading": x = x with { Reading = V<EdReadingB>() }; break;

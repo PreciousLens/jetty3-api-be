@@ -7,6 +7,10 @@ namespace Jetty3.Api.Endpoints;
 /// <summary>Saved steps and feedback from the field (build step n, brief 9.4).
 /// GET /saved-steps lists the workspace's saved steps with how many procedures use each; POST /saved-steps saves a step
 /// as one. A draft's steps point to the saved step they were made from (ProcStepDoc.Saved).
+/// PUT /saved-steps/{sid} changes a saved step (gaps build, step r; brief 9.4: "editing a saved step updates every procedure
+/// that uses it, and each one then goes for review"): every draft that uses it is updated at once (its version goes up, so
+/// an editor open on it reloads rather than overwriting the change); procedures in review, waiting for approval or checks,
+/// and approved ones are never changed in place: they take the new wording in their next revision (ProcedureRevise.cs).
 /// Feedback from the field: the comments written on steps during runs of the previous revision (the procedure the draft
 /// was copied from, or else the newest approved or superseded procedure with the same number) are shown on the matching
 /// step of the draft. PUT /{id}/field records that the author added one as a note or dismissed it.</summary>
@@ -57,6 +61,52 @@ public static partial class ProcedureEndpoints
             };
             await db.ProcSavedSteps.InsertOneAsync(s);
             return Results.Ok(SavedJson(s, 0));
+        });
+        g.MapPut("/saved-steps/{sid}", async (string ws, string sid, SavedBody req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
+            if (!c.Can("write")) return No("Only people who write procedures can change saved steps.");
+            var s = await db.ProcSavedSteps.Find(x => x.Id == sid && x.WorkspaceId == c.Ws && !x.Deleted).FirstOrDefaultAsync();
+            if (s == null) return Results.NotFound(new { message = "That saved step isn't here any more." });
+            var name = Clean(req.Name, 120); var text = Clean(req.Text, MaxText);
+            if (name.Length == 0) return Bad("Give the saved step a name.");
+            if (text.Length == 0) return Bad("Write the step before saving it.");
+            if (await db.ProcSavedSteps.Find(x => x.WorkspaceId == c.Ws && !x.Deleted && x.Id != sid && x.Name.ToLower() == name.ToLower()).AnyAsync())
+                return Conflict($"There is already a saved step called \"{name}\".");
+            var roles = req.Roles == null ? s.Roles : StepRoles.Where(z => req.Roles.Contains(z)).ToList(); if (roles.Count == 0) roles = new List<string> { "field" };
+            ProcReadingDoc? rd = s.Reading;
+            if (req.Reading is { } nr)
+            {
+                double? lo = nr.Min is { } a && double.IsFinite(a) ? a : null, hi = nr.Max is { } b && double.IsFinite(b) ? b : null;
+                if (lo > hi) return Bad("The lowest limit is above the highest.");
+                rd = new ProcReadingDoc { Label = Clean(nr.Label, 80), Unit = Clean(nr.Unit, 20), Min = lo ?? 0, Max = hi ?? 0, NoMin = lo == null, NoMax = hi == null };
+            }
+            var was = $"{s.Name}: {s.Text}";
+            s.Name = name; s.Text = text; s.Roles = roles; s.Other = roles.Contains("super") ? (req.Other == null ? s.Other : Clean(req.Other, 60)) : "";
+            s.Info = req.Info == null ? s.Info : Clean(req.Info, MaxText); s.Reading = rd; s.By = new ProcPersonDoc { Name = c.Name, Email = c.Email }; s.At = DateTime.UtcNow;
+            await db.ProcSavedSteps.ReplaceOneAsync(x => x.Id == s.Id, s);
+            // drafts that use it change now; the rest take it in their next revision
+            var users = await db.Procedures.Find(x => x.WorkspaceId == c.Ws && !x.Deleted && x.Status != "superseded" && x.Steps.Any(st => st.Saved == sid)).ToListAsync();
+            var drafts = 0; var later = new List<object>();
+            foreach (var p in users)
+            {
+                if (p.Status != "draft") { later.Add(new { id = p.Id, title = p.Title, code = p.Code, rev = p.Rev, status = p.Status }); continue; }
+                for (var attempt = 0; attempt < 4; attempt++)
+                {
+                    var cur = attempt == 0 ? p : await db.Procedures.Find(x => x.Id == p.Id).FirstOrDefaultAsync();
+                    if (cur == null || cur.Status != "draft") break;
+                    var changed = false; foreach (var st in cur.Steps.Where(st => st.Saved == sid)) changed |= ApplySaved(st, s);
+                    if (!changed) break;
+                    var res = await db.Procedures.UpdateOneAsync(SameDraft(cur.Id, cur.Version), Builders<Procedure>.Update.Set(x => x.Steps, cur.Steps).Set(x => x.Version, cur.Version + 1).Set(x => x.EditedAt, DateTime.UtcNow));
+                    if (res.MatchedCount == 0) continue; // saved by its author at the same moment: read it again
+                    drafts++;
+                    await LogAsync(db, c, cur, "", "saved_step", detail: $"Saved step \"{name}\" changed");
+                    break;
+                }
+            }
+            await access.AuditAsync(http.User, ws, "proc.saved_step.edit", $"{s.Id}: {was} -> {name}: {text}");
+            var used = await UsedCountsAsync(db, c.Ws);
+            return Results.Ok(new { item = SavedJson(s, used.GetValueOrDefault(s.Id)), drafts, later });
         });
         g.MapPut("/{id}/field", async (string ws, string id, FieldBody req, MongoStore db, AccessService access, HttpContext http) =>
         {

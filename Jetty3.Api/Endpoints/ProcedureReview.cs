@@ -108,7 +108,7 @@ public static partial class ProcedureEndpoints
             var x = secs[si].L[ix];
             switch (g.Type)
             {
-                case "text": x = x with { Text = g.To }; break;
+                case "text": x = x with { Text = g.To, Saved = x.Text == g.To ? x.Saved : null }; break; // new wording: a step of its own, no longer the saved step
                 case "limit":
                     if (x.Reading == null) return (null, "That step no longer records a value.");
                     if (g.Min > g.Max) return (null, "The lowest limit is above the highest.");

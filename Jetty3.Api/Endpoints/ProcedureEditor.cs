@@ -25,7 +25,8 @@ public static partial class ProcedureEndpoints
     public record DismissBody(string[]? Keys);
     public record SendBody(string? Cid, int? Version, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? Note);
 
-    private static readonly string[] NoteKinds = { "warning", "caution", "note" };
+    /// <summary>danger is the fourth label type of the ANSI Z535 / ISO 3864 preset (company rules)</summary>
+    private static readonly string[] NoteKinds = { "danger", "warning", "caution", "note" };
     private static readonly Regex ChRe = new(@"^[A-Za-z0-9]{0,6}$"), IdRe = new(@"^[A-Za-z0-9_.\-]{1,60}$"), SchemeRe = new(@"^[a-z][a-z0-9+.\-]*:", RegexOptions.IgnoreCase);
     private const int MaxNotes = 20, MaxPics = 30, MaxStepFiles = 20, MaxLinks = 20, MaxRows = 60, MaxCols = 20, MaxLines = 100;
 
@@ -78,6 +79,7 @@ public static partial class ProcedureEndpoints
         DryFile? src = null;
         if (p.SourceFile.Length > 0)
             src = await db.Files.Find(x => x.Id == p.SourceFile).Project(x => new DryFile { Id = x.Id, Name = x.FileName, Type = x.ContentType, Size = x.Size }).FirstOrDefaultAsync();
+        var rules = await RulesOfAsync(db, c.Ws);
         var prevRev = p.RevOf.Length == 0 ? null : await db.Procedures.Find(x => x.Id == p.RevOf && x.WorkspaceId == p.WorkspaceId).Project(x => x.Rev).FirstOrDefaultAsync();
         return new
         {
@@ -90,7 +92,9 @@ public static partial class ProcedureEndpoints
                 sourceFile = src == null ? null : FileJson(src),
                 revOf = p.RevOf.Length > 0 ? new { id = p.RevOf, rev = prevRev } : null,
             },
-            gates = p.Route == "approved" ? GatesJson(c, p) : null,
+            gates = p.Route == "approved" ? GatesJson(c, p, CheckersFor(rules, p.Type)) : null,
+            house = HouseJson(rules),
+            defaults = CanEdit(c, p) && p.Route == "draft" ? DefaultsJson(rules, p) : null,
             dismissed = p.CheckDismissed,
             field = CanEdit(c, p) ? await FieldJsonAsync(db, p) : null,
             doc = DocJson(p),

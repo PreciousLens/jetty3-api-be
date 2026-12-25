@@ -229,8 +229,34 @@ public class ProcCheckRules
     [BsonElement("verbs")] public List<string> Verbs { get; set; } = new();
     [BsonElement("vague")] public List<string> Vague { get; set; } = new();
     [BsonElement("maxWords")] public int MaxWords { get; set; } = 20;
+    /// <summary>how steps are numbered on screen (brief 9.4: a display format, not data): dec 4.1, 4.1.1 | alpha A, A.01 | chalpha 4A, 4A.1</summary>
+    [BsonElement("num"), BsonIgnoreIfDefault] public string Num { get; set; } = "";
+    /// <summary>the warning label types' names and meanings (empty = Warning, Caution, Note); a "danger" label adds a fourth type (ANSI Z535 / ISO 3864)</summary>
+    [BsonElement("labels")] public List<ProcLabelDoc> Labels { get; set; } = new();
+    /// <summary>per procedure type: how many people check an approved import, and the default reviewers, approvers and times</summary>
+    [BsonElement("types")] public List<ProcTypeDefDoc> Types { get; set; } = new();
     /// <summary>every change: who, when and what changed</summary>
     [BsonElement("log")] public List<ProcRulesLogDoc> Log { get; set; } = new();
+}
+
+/// <summary>A warning label type: K = danger | warning | caution | note.</summary>
+public class ProcLabelDoc
+{
+    [BsonElement("k")] public string K { get; set; } = "";
+    [BsonElement("name")] public string Name { get; set; } = "";
+    [BsonElement("means"), BsonIgnoreIfDefault] public string Means { get; set; } = "";
+}
+
+/// <summary>Company settings for one procedure type (brief 9.3, 9.4t).</summary>
+public class ProcTypeDefDoc
+{
+    [BsonElement("type")] public string Type { get; set; } = "";
+    /// <summary>people besides the importer who check an approved import before it goes live (0 to 2)</summary>
+    [BsonElement("checkers")] public int Checkers { get; set; } = 1;
+    [BsonElement("reviewers")] public List<ProcPersonDoc> Reviewers { get; set; } = new();
+    [BsonElement("approvers")] public List<ProcPersonDoc> Approvers { get; set; } = new();
+    [BsonElement("reviewDays")] public int ReviewDays { get; set; } = 5;
+    [BsonElement("approveDays")] public int ApproveDays { get; set; } = 3;
 }
 
 public class ProcRulesLogDoc

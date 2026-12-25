@@ -9,7 +9,7 @@ namespace Jetty3.Api.Endpoints;
 /// gate 1, the app: every step the importer wasn't sure of carries a flag until the importer marks it checked in the editor
 /// (a draft save may clear a flag, never add one), and publishing is refused while any is left;
 /// gate 2, the importer: publishing needs the tick "I checked every step against the signed document";
-/// further gates, other people: as many checkers as the procedure type asks for (CheckersFor, default 1), each a different
+/// further gates, other people: as many checkers as the company asks for the procedure type (CheckersFor, default 1), each a different
 /// member who can review or approve and none of them the importer. Publish makes it Waiting for checks (or Approved straight
 /// away when the type asks for no checkers). Each checker confirms or raises a problem; the last confirmation makes it
 /// Approved and live (with the dates written on the signed document); a problem sends it back to the importer as a draft.
@@ -17,10 +17,6 @@ namespace Jetty3.Api.Endpoints;
 public static partial class ProcedureEndpoints
 {
     public record GateBody(string? Act, string? Cid, int? Version, bool? Checked, string[]? Checkers, string? Why);
-
-    /// <summary>how many people must check an approved import of this type, besides the importer (0 to 2). A company setting
-    /// per type later (build step o); 1 for every type until then.</summary>
-    private static int CheckersFor(string type) => 1;
 
     private static bool IsImporter(Ctx c, Procedure p) => IsMe(c, p.Author) || Same(p.CreatedBy, c.Email);
     private static ProcGateDoc? MyGate(Ctx c, Procedure p) => p.Gates.FirstOrDefault(g => g.Kind == "person" && Same(g.Email, c.Email));
@@ -31,13 +27,13 @@ public static partial class ProcedureEndpoints
         g.MapPost("/{id}/gates", (string ws, string id, GateBody req, MongoStore db, AccessService access, HttpContext http) => GatesAsync(ws, id, req, db, access, http));
     }
 
-    private static object GateAns(Ctx c, Procedure p) => new { status = p.Status, version = p.Version, gates = GatesJson(c, p) };
+    private static object GateAns(Ctx c, Procedure p, int need) => new { status = p.Status, version = p.Version, gates = GatesJson(c, p, need) };
 
-    private static object GatesJson(Ctx c, Procedure p) => new
+    private static object GatesJson(Ctx c, Procedure p, int need) => new
     {
         gates = p.Gates.Select(x => new { kind = x.Kind, name = x.Name, email = x.Email, state = x.State, at = x.At == null ? null : Utc(x.At) }),
         problem = p.Problem == null ? null : new { by = new { name = p.Problem.Name, email = p.Problem.Email }, text = p.Problem.Text, at = Utc(p.Problem.At) },
-        checkers = CheckersFor(p.Type), canCheck = CanCheck(c, p),
+        checkers = need, canCheck = CanCheck(c, p),
         approvedOn = p.ApprovedOn.Length > 0 ? p.ApprovedOn : null, approvedBy = p.ApprovedBy.Select(Person), nextReview = p.NextReview.Length > 0 ? p.NextReview : null,
     };
 
@@ -71,10 +67,12 @@ public static partial class ProcedureEndpoints
         var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
         var act = Clean(req.Act, 20); if (act is not ("publish" or "confirm" or "problem")) return Bad("Unknown action.");
         var cid = Clean(req.Cid, 100);
+        var rules = await RulesOfAsync(db, c.Ws);
         for (var attempt = 0; attempt < 4; attempt++)
         {
             var p = await ProcAsync(db, c, id); if (p == null) return Gone();
             if (p.Route != "approved") return Conflict("Only an imported approved document has check gates.");
+            object GateAns(Ctx c, Procedure p) => ProcedureEndpoints.GateAns(c, p, CheckersFor(rules, p.Type));
             var now = DateTime.UtcNow; var detail = ""; var log = act;
             if (act == "publish")
             {
@@ -87,7 +85,7 @@ public static partial class ProcedureEndpoints
                     if (p.Steps.FirstOrDefault(s => s.Flag.Length > 0) is { } fl) return Bad($"Step {fl.Ref} still needs checking against the signed document.");
                     if (p.Steps.FirstOrDefault(s => s.Text.Trim().Length == 0) is { } empty) return Bad($"Step {empty.Ref} has no wording yet.");
                     if (req.Checked != true) return Bad("Tick that you checked every step against the signed document.");
-                    var need = CheckersFor(p.Type);
+                    var need = CheckersFor(rules, p.Type);
                     var names = (req.Checkers ?? Array.Empty<string>()).Where(x => x != null).Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
                     if (names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Count) return Bad("Each checker must be a different person.");
                     if (names.Count != need) return Bad(need == 1 ? "Choose one person to check it." : $"Choose {need} people to check it.");

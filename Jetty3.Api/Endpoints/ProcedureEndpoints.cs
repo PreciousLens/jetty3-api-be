@@ -381,6 +381,8 @@ public static partial class ProcedureEndpoints
             var ids = procs.Select(x => x.Id).ToList();
             var runs = (await db.ProcRuns.Find(x => ids.Contains(x.ProcedureId)).ToListAsync())
                 .GroupBy(x => x.ProcedureId).ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.StartedAt).ThenByDescending(x => x.Id).First());
+            // an approved procedure with a revision being written: the list offers to open it rather than start another
+            var revising = procs.Where(x => x.RevOf.Length > 0 && x.Status != "approved" && x.Status != "superseded").GroupBy(x => x.RevOf).ToDictionary(g => g.Key, g => g.First());
             var wsName = ws == Ws.Jetty3 ? "Jetty 3" : (await db.Workspaces.Find(x => x.Id == ws).Project(x => x.Name).FirstOrDefaultAsync()) ?? "";
             http.Response.Headers["Cache-Control"] = "no-store";
             return Results.Ok(new
@@ -397,6 +399,7 @@ public static partial class ProcedureEndpoints
                     editedAt = p.EditedAt == null ? null : Utc(p.EditedAt), nextReview = p.NextReview.Length > 0 ? p.NextReview : null,
                     signedPdf = p.SignedPdf.Length > 0, prevRev = p.PrevRev.Length > 0 ? p.PrevRev : null,
                     run = RunRow(p, runs.GetValueOrDefault(p.Id)),
+                    revising = p.Status == "approved" && revising.TryGetValue(p.Id, out var rx) ? new { id = rx.Id, rev = rx.Rev } : null,
                 }),
             });
         });
@@ -411,7 +414,7 @@ public static partial class ProcedureEndpoints
         });
 
         g.MapPost("", (string ws, NewBody req, MongoStore db, AccessService access, HttpContext http) => CreateAsync(ws, req, db, access, http));
-        MapEditor(g); MapReview(g); MapTrack(g); MapGates(g); MapLibrary(g); MapRules(g); // the draft editor: GET /{id}/edit, PUT /{id}/content, POST /{id}/send (ProcedureEditor.cs)
+        MapEditor(g); MapReview(g); MapTrack(g); MapGates(g); MapLibrary(g); MapRules(g); MapRevise(g); // the draft editor: GET /{id}/edit, PUT /{id}/content, POST /{id}/send (ProcedureEditor.cs)
 
         g.MapGet("/{id}", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
         {

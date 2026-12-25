@@ -5,8 +5,9 @@ using MongoDB.Driver;
 namespace Jetty3.Api.Endpoints;
 
 /// <summary>Approve (build step l; brief 9.7). Awaiting approval, every named approver must approve the final version.
-/// The last approval makes it Approved and live: the approval date and the next review date are set, and an older
-/// approved procedure with the same document number becomes Superseded. Any approver can send it back with a reason,
+/// The last approval makes it Approved and live: the approval date, the revision number (ProcedureRevise.cs) and the
+/// next review date are set, and the approved procedure it revises (or an older one with the same document number)
+/// becomes Superseded. Any approver can send it back with a reason,
 /// which returns it to Resolving comments (approvals so far are cleared) and leaves the reason as an open comment the
 /// author must resolve before sending it for approval again. Both are POST /{id}/review actions.</summary>
 public static partial class ProcedureEndpoints
@@ -39,7 +40,8 @@ public static partial class ProcedureEndpoints
                     p.Status = "approved"; p.StatusAt = now; p.Approver = null; p.Reviewer = null; p.OpenItems = 0;
                     p.ApprovedOn = now.ToString("yyyy-MM-dd"); p.ApprovedBy = p.Approvers.ToList();
                     p.NextReview = now.AddMonths(ReviewMonthsOf(p.Type)).ToString("yyyy-MM-dd");
-                    detail = "approved";
+                    p.Rev = await ApprovedRevAsync(db, p);
+                    detail = $"approved as Rev {p.Rev}";
                 }
                 else { p.Approver = next; detail = $"waiting for {next.Name}"; }
             }
@@ -58,7 +60,7 @@ public static partial class ProcedureEndpoints
             var filter = F.Eq(x => x.Id, p.Id) & F.Eq(x => x.Status, "awaiting_approval") & (ver == 0 ? F.Or(F.Eq("version", 0), F.Exists("version", false)) : F.Eq(x => x.Version, ver));
             var up = Builders<Procedure>.Update.Set(x => x.Status, p.Status).Set(x => x.StatusAt, p.StatusAt).Set(x => x.Approvals, p.Approvals)
                 .Set(x => x.Approver, p.Approver).Set(x => x.Reviewer, p.Reviewer).Set(x => x.Threads, p.Threads).Set(x => x.OpenItems, p.OpenItems)
-                .Set(x => x.ApprovedOn, p.ApprovedOn).Set(x => x.ApprovedBy, p.ApprovedBy).Set(x => x.NextReview, p.NextReview).Set(x => x.Version, ver + 1);
+                .Set(x => x.ApprovedOn, p.ApprovedOn).Set(x => x.ApprovedBy, p.ApprovedBy).Set(x => x.NextReview, p.NextReview).Set(x => x.Rev, p.Rev).Set(x => x.Version, ver + 1);
             var res = await db.Procedures.UpdateOneAsync(filter, up);
             if (res.MatchedCount == 0) continue; // someone else acted at the same moment: read again and retry
             p.Version = ver + 1;

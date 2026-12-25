@@ -60,6 +60,8 @@ public class ProcStepDoc
     [BsonElement("pid")] public bool Pid { get; set; }
     /// <summary>import: what the app wasn't sure of ("the app wasn't sure who does 4.2.1"); cleared when the author marks it checked</summary>
     [BsonElement("flag"), BsonIgnoreIfDefault] public string Flag { get; set; } = "";
+    /// <summary>the import flag the author marked checked (kept so Mark as Checked can be undone; never shown in a run)</summary>
+    [BsonElement("checked"), BsonIgnoreIfDefault] public string Checked { get; set; } = "";
 
     // ---- written in the editor (build step j) ----
     /// <summary>stays the same when the step moves; Ref is worked out from its place</summary>
@@ -155,6 +157,8 @@ public class Procedure
     /// <summary>import | blank | copy</summary>
     [BsonElement("start"), BsonIgnoreIfDefault] public string Start { get; set; } = "";
     [BsonElement("copiedFrom"), BsonIgnoreIfDefault] public string CopiedFrom { get; set; } = "";
+    /// <summary>a new revision: the approved procedure it revises (superseded by it when it is approved)</summary>
+    [BsonElement("revOf"), BsonIgnoreIfDefault] public string RevOf { get; set; } = "";
     [BsonElement("reviewers")] public List<ProcPersonDoc> Reviewers { get; set; } = new();
     [BsonElement("approvers")] public List<ProcPersonDoc> Approvers { get; set; } = new();
     [BsonElement("reviewDays")] public int ReviewDays { get; set; } = 5;

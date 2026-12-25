@@ -78,6 +78,7 @@ public static partial class ProcedureEndpoints
         DryFile? src = null;
         if (p.SourceFile.Length > 0)
             src = await db.Files.Find(x => x.Id == p.SourceFile).Project(x => new DryFile { Id = x.Id, Name = x.FileName, Type = x.ContentType, Size = x.Size }).FirstOrDefaultAsync();
+        var prevRev = p.RevOf.Length == 0 ? null : await db.Procedures.Find(x => x.Id == p.RevOf && x.WorkspaceId == p.WorkspaceId).Project(x => x.Rev).FirstOrDefaultAsync();
         return new
         {
             me = Me(c), now = Utc(DateTime.UtcNow), canEdit = CanEdit(c, p),
@@ -87,6 +88,7 @@ public static partial class ProcedureEndpoints
                 author = p.Author == null ? null : Person(p.Author), reviewers = p.Reviewers.Select(Person), approvers = p.Approvers.Select(Person),
                 reviewDays = p.ReviewDays, approveDays = p.ApproveDays, version = p.Version, editedAt = p.EditedAt == null ? null : Utc(p.EditedAt),
                 sourceFile = src == null ? null : FileJson(src),
+                revOf = p.RevOf.Length > 0 ? new { id = p.RevOf, rev = prevRev } : null,
             },
             gates = p.Route == "approved" ? GatesJson(c, p) : null,
             dismissed = p.CheckDismissed,
@@ -121,7 +123,7 @@ public static partial class ProcedureEndpoints
                         starts = x.Free ? "none" : x.After.Length > 0 && idOfRef.TryGetValue(x.After, out var a) ? a : "prev",
                         table = x.Table, pics = (x.Pics ?? new()).Select(pc => new { file = FileJson(pc.File), cap = pc.Cap }),
                         files = (x.Files ?? new()).Select(FileJson), links = x.Links ?? new(),
-                        flag = x.Flag.Length > 0 ? x.Flag : null, pid = x.Pid,
+                        flag = x.Flag.Length > 0 ? x.Flag : null, @checked = x.Flag.Length == 0 && x.Checked.Length > 0 ? x.Checked : null, pid = x.Pid,
                         saved = x.Saved.Length > 0 ? x.Saved : null, savedName = x.Saved.Length > 0 ? x.SavedName : null,
                     }),
                 }),
@@ -209,6 +211,7 @@ public static partial class ProcedureEndpoints
             {
                 if (x == null) return Fail("The draft couldn't be read.");
                 var r = $"{key}.{++n}"; var sid = Uid(x.Id, "e"); old.TryGetValue(sid, out var was);
+                var orig = was == null ? "" : was.Flag.Length > 0 ? was.Flag : was.Checked; // the step's import flag, checked or not
                 var roles = StepRoles.Where(z => (x.Roles ?? Array.Empty<string>()).Contains(z)).ToList(); if (roles.Count == 0) roles.Add("field");
                 ProcReadingDoc? rd = null;
                 if (x.Reading is { } nr)
@@ -233,8 +236,9 @@ public static partial class ProcedureEndpoints
                     Caution = string.Join("\n", notes.Where(z => z.K != "note" && z.T.Length > 0).Select(z => z.T)),
                     Reading = rd, Photo = x.Photo == true, Note = x.Comment == true, HoldPoint = x.HoldPoint == true,
                     Verify = was?.Verify ?? false, Pid = was?.Pid ?? false, Table = table,
-                    // an import flag can be cleared (Mark as Checked, brief 9.3) but never added or changed from the editor
-                    Flag = was != null && was.Flag.Length > 0 && !string.IsNullOrEmpty(x.Flag) ? was.Flag : "",
+                    // an import flag can be cleared (Mark as Checked, brief 9.3) and put back (Undo), but never added or changed from the editor
+                    Flag = orig.Length > 0 && !string.IsNullOrEmpty(x.Flag) ? orig : "",
+                    Checked = orig.Length > 0 && string.IsNullOrEmpty(x.Flag) ? orig : "",
                     Pics = (x.Pics ?? Array.Empty<EdPicB>()).Where(z => z != null).Select(z => (F: FileOf(z.File?.Id), Cap: Clean(z.Cap, 500))).Where(z => z.F != null).Take(MaxPics)
                         .Select(z => new ProcPicDoc { File = z.F!, Cap = z.Cap }).ToList(),
                     Files = (x.Files ?? Array.Empty<EdFileB>()).Select(z => FileOf(z?.Id)).Where(z => z != null).Take(MaxStepFiles).Select(z => z!).ToList(),

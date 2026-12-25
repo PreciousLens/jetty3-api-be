@@ -41,11 +41,14 @@ public static partial class ProcedureEndpoints
         approvedOn = p.ApprovedOn.Length > 0 ? p.ApprovedOn : null, approvedBy = p.ApprovedBy.Select(Person), nextReview = p.NextReview.Length > 0 ? p.NextReview : null,
     };
 
-    /// <summary>live now: an older approved procedure with the same document number is superseded by it</summary>
+    /// <summary>live now: the approved procedure it revises, and any older approved procedure with the same document number, are superseded by it</summary>
     private static async Task SupersedeOlderAsync(MongoStore db, Procedure p, DateTime now)
     {
-        if (p.Status != "approved" || p.Code.Length == 0) return;
-        var old = await db.Procedures.Find(x => x.WorkspaceId == p.WorkspaceId && x.Code == p.Code && x.Id != p.Id && x.Status == "approved" && !x.Deleted).ToListAsync();
+        if (p.Status != "approved" || (p.Code.Length == 0 && p.RevOf.Length == 0)) return;
+        var F = Builders<Procedure>.Filter;
+        var which = p.Code.Length > 0 ? F.Eq(x => x.Code, p.Code) : F.Eq(x => x.Id, p.RevOf);
+        if (p.Code.Length > 0 && p.RevOf.Length > 0) which |= F.Eq(x => x.Id, p.RevOf);
+        var old = await db.Procedures.Find(F.Eq(x => x.WorkspaceId, p.WorkspaceId) & which & F.Ne(x => x.Id, p.Id) & F.Eq(x => x.Status, "approved") & F.Eq(x => x.Deleted, false)).ToListAsync();
         foreach (var o in old)
             await db.Procedures.UpdateOneAsync(x => x.Id == o.Id && x.Status == "approved", Builders<Procedure>.Update.Set(x => x.Status, "superseded").Set(x => x.StatusAt, now));
         if (old.Count == 0) return;

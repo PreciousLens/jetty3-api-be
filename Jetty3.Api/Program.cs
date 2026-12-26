@@ -89,6 +89,13 @@ builder.Services.AddAuthorization();
 builder.Services.AddScoped<AccessService>();
 builder.Services.AddSingleton<IMailer, SmtpMailer>();
 builder.Services.AddSingleton<NotifyQueue>();
+// the technical review (AI): only with the AI service's key in the host's environment (ANTHROPIC_API_KEY); a stand-in that sends
+// nothing anywhere is for local tests only. With neither, the review is off whatever a company chooses.
+var techKey = cfg["ANTHROPIC_API_KEY"];
+ITechReviewer? techReviewer = !string.IsNullOrWhiteSpace(techKey)
+    ? new ClaudeTechReviewer(techKey.Trim(), cfg["TechReview:Model"] is { Length: > 0 } tm ? tm : "claude-opus-5-6", cfg["TechReview:Effort"] is { Length: > 0 } te ? te : "medium")
+    : builder.Environment.IsDevelopment() && cfg.GetValue("TechReview:StandIn", false) ? new StandInTechReviewer() : null;
+builder.Services.AddSingleton(new TechHost(techReviewer));
 builder.Services.AddHostedService<FollowUpWorker>();
 builder.Services.AddHostedService<ChangeNotifyWorker>();
 builder.Services.AddDataProtection().SetApplicationName("Jetty3.Api");

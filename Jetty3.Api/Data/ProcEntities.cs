@@ -213,6 +213,75 @@ public class Procedure
     // ---- feedback from the field ----
     /// <summary>run comments from the previous revision the author has added as a note or dismissed</summary>
     [BsonElement("fieldDone")] public List<ProcFieldDoneDoc> FieldDone { get; set; } = new();
+
+    // ---- the technical review (AI) ----
+    /// <summary>files the author attached to supporting documents so the technical review can read them (by the line's text)</summary>
+    [BsonElement("refFiles"), BsonIgnoreIfNull] public List<ProcRefFileDoc>? RefFiles { get; set; }
+}
+
+/// <summary>A supporting document line ("P&amp;ID 1234-001 Fuel gas") and the file attached to it.</summary>
+public class ProcRefFileDoc
+{
+    [BsonElement("text")] public string Text { get; set; } = "";
+    [BsonElement("file")] public DryFile File { get; set; } = new();
+}
+
+/// <summary>One run of the technical review (AI), kept as a log: who ran it, on which version, the documents it read (with a
+/// fingerprint of each), the prompt version, the model and its whole answer. Findings never change the procedure by themselves.
+/// State: running | done | failed.</summary>
+public class ProcTechRun
+{
+    [BsonId] public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    [BsonElement("workspaceId")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("procedureId")] public string ProcedureId { get; set; } = "";
+    [BsonElement("rev")] public string Rev { get; set; } = "";
+    [BsonElement("version")] public int Version { get; set; }
+    [BsonElement("state")] public string State { get; set; } = "running";
+    [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
+    [BsonElement("doneAt"), BsonIgnoreIfNull] public DateTime? DoneAt { get; set; }
+    [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
+    /// <summary>claude | stand-in (local tests only)</summary>
+    [BsonElement("reviewer")] public string Reviewer { get; set; } = "";
+    [BsonElement("model"), BsonIgnoreIfDefault] public string Model { get; set; } = "";
+    [BsonElement("promptVersion")] public string PromptVersion { get; set; } = "";
+    [BsonElement("docs")] public List<ProcTechReadDoc> Docs { get; set; } = new();
+    /// <summary>sha256 of the procedure text that was sent</summary>
+    [BsonElement("procSha"), BsonIgnoreIfDefault] public string ProcSha { get; set; } = "";
+    /// <summary>the model's whole answer, as received</summary>
+    [BsonElement("output"), BsonIgnoreIfDefault] public string Output { get; set; } = "";
+    [BsonElement("findings")] public List<ProcTechFindingDoc> Findings { get; set; } = new();
+    [BsonElement("stopReason"), BsonIgnoreIfDefault] public string StopReason { get; set; } = "";
+    [BsonElement("inTok"), BsonIgnoreIfDefault] public long InTok { get; set; }
+    [BsonElement("outTok"), BsonIgnoreIfDefault] public long OutTok { get; set; }
+    [BsonElement("error"), BsonIgnoreIfDefault] public string Error { get; set; } = "";
+}
+
+/// <summary>A supporting document as the review saw it: Read false says why it wasn't read (no file, a type it can't read, too big).</summary>
+public class ProcTechReadDoc
+{
+    [BsonElement("text")] public string Text { get; set; } = "";
+    [BsonElement("fileId"), BsonIgnoreIfDefault] public string FileId { get; set; } = "";
+    [BsonElement("name"), BsonIgnoreIfDefault] public string Name { get; set; } = "";
+    [BsonElement("type"), BsonIgnoreIfDefault] public string Type { get; set; } = "";
+    [BsonElement("size"), BsonIgnoreIfDefault] public long Size { get; set; }
+    [BsonElement("sha256"), BsonIgnoreIfDefault] public string Sha256 { get; set; } = "";
+    [BsonElement("read")] public bool Read { get; set; }
+    [BsonElement("why"), BsonIgnoreIfDefault] public string Why { get; set; } = "";
+}
+
+/// <summary>A technical finding. Step: the step's ref ("4.3.5"), a section key, or "" for the overview. Kind: missing_step | valve |
+/// tag | question | other. Fix: the step rewritten (or ""); Add: a step to add after it (or "").</summary>
+public class ProcTechFindingDoc
+{
+    [BsonElement("step")] public string Step { get; set; } = "";
+    /// <summary>the step's or section's id when the review ran ("ov" for the overview or a number not in the procedure)</summary>
+    [BsonElement("at")] public string At { get; set; } = "ov";
+    [BsonElement("kind")] public string Kind { get; set; } = "";
+    [BsonElement("title")] public string Title { get; set; } = "";
+    [BsonElement("why")] public string Why { get; set; } = "";
+    [BsonElement("source")] public string Source { get; set; } = "";
+    [BsonElement("fix"), BsonIgnoreIfDefault] public string Fix { get; set; } = "";
+    [BsonElement("add"), BsonIgnoreIfDefault] public string Add { get; set; } = "";
 }
 
 /// <summary>A run comment from the previous revision that the author has handled. State: used (added as a note) | dismissed.</summary>
@@ -238,6 +307,8 @@ public class ProcCheckRules
     [BsonElement("labels")] public List<ProcLabelDoc> Labels { get; set; } = new();
     /// <summary>per procedure type: how many people check an approved import, and the default reviewers, approvers and times</summary>
     [BsonElement("types")] public List<ProcTypeDefDoc> Types { get; set; } = new();
+    /// <summary>the company has switched the technical review (AI) on; it only runs when the server also has the AI service's key</summary>
+    [BsonElement("tech"), BsonIgnoreIfDefault] public bool Tech { get; set; }
     /// <summary>every change: who, when and what changed</summary>
     [BsonElement("log")] public List<ProcRulesLogDoc> Log { get; set; } = new();
 }

@@ -78,6 +78,8 @@ public static partial class ProcedureEndpoints
             Reviewers = src.Reviewers.Where(r => !Same(r.Email, c.Email)).ToList(), Approvers = src.Approvers.Where(r => !Same(r.Email, c.Email)).ToList(),
             ReviewDays = src.ReviewDays, ApproveDays = src.ApproveDays, OverviewNum = src.OverviewNum, Num = src.Num,
             Overview = src.Overview == null ? null : Copy(src.Overview),
+            // the supporting documents' attached files, for the technical review (the files themselves are shared, not copied)
+            RefFiles = src.RefFiles?.Select(f => new ProcRefFileDoc { Text = f.Text, File = new DryFile { Id = f.File.Id, Name = f.File.Name, Type = f.File.Type, Size = f.File.Size } }).ToList(),
             Sections = src.Sections.Select(Copy).ToList(), Steps = src.Steps.Select(Copy).ToList(),
         };
         foreach (var st in p.Steps) { st.Flag = ""; st.Checked = ""; }

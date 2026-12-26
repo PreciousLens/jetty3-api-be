@@ -9,21 +9,19 @@ namespace Jetty3.Api.Endpoints;
 /// the word limit; the house style, how steps are numbered and the warning label names and meanings; and per procedure
 /// type, how many people check an approved import and the default reviewers, approvers and times. PUT /check-rules changes
 /// them: people who own procedures only. Every change is logged (who, when, what changed). The checker runs in the browser.
-/// The technical review (AI) is not built here: it stays switched off (TechReviewOn) until the company decides to use an
-/// outside AI service, which sends procedure content out and needs its own agreement and key.</summary>
+/// The technical review (AI) runs only when the server has the AI service's key and the company has switched it on here (Tech);
+/// it sends procedure content and the attached supporting documents out, so it is off until the company decides (ProcedureTech.cs).</summary>
 public static partial class ProcedureEndpoints
 {
     public record LabelB(string? K, string? Name, string? Means);
     public record TypeDefB(string? Type, int? Checkers, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays);
     public record RulesBody(Dictionary<string, bool>? On, Dictionary<string, string>? Level, string[]? Verbs, string[]? Vague, int? MaxWords,
-        string? Num = null, LabelB[]? Labels = null, TypeDefB[]? Types = null);
+        string? Num = null, LabelB[]? Labels = null, TypeDefB[]? Types = null, bool? Tech = null);
 
     private static readonly string[] RuleKeys = { "headings", "steady", "verb", "oneAction", "vague", "short", "warnAction", "values", "valves", "warnHold" };
     private static readonly string[] RuleLevels = { "important", "recommended", "advice" };
     private static readonly string[] NumStyles = { "dec", "alpha", "chalpha" };
     private static readonly string[] LabelKinds = { "danger", "warning", "caution", "note" };
-    /// <summary>the technical review (AI) is off; switching it on is a decision for the company, not a setting here</summary>
-    private const bool TechReviewOn = false;
 
     private static Task<ProcCheckRules?> RulesOfAsync(MongoStore db, string ws) => db.ProcCheckRules.Find(x => x.Id == ws).FirstOrDefaultAsync()!;
 
@@ -33,14 +31,14 @@ public static partial class ProcedureEndpoints
 
     private static void MapRules(RouteGroupBuilder g)
     {
-        g.MapGet("/check-rules", async (string ws, MongoStore db, AccessService access, HttpContext http) =>
+        g.MapGet("/check-rules", async (string ws, MongoStore db, AccessService access, TechHost tech, HttpContext http) =>
         {
             var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
             if (!c.Docs) return No("Company rules are for people who write procedures.");
             http.Response.Headers["Cache-Control"] = "no-store";
-            return Results.Ok(RulesJson(c, await RulesOfAsync(db, c.Ws)));
+            return Results.Ok(RulesJson(c, await RulesOfAsync(db, c.Ws), tech));
         });
-        g.MapPut("/check-rules", async (string ws, RulesBody req, MongoStore db, AccessService access, HttpContext http) =>
+        g.MapPut("/check-rules", async (string ws, RulesBody req, MongoStore db, AccessService access, TechHost tech, HttpContext http) =>
         {
             var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
             if (!c.Can("own")) return No("Only people who own procedures can change the company rules.");
@@ -87,21 +85,25 @@ public static partial class ProcedureEndpoints
                 MaxWords = req.MaxWords is { } mw && mw >= 5 && mw <= 60 ? mw : 20,
                 Num = req.Num == null ? old.Num : NumStyles.Contains(req.Num) && req.Num != "dec" ? req.Num : "",
                 Labels = labels, Types = types, Log = old.Log,
+                // the switch is kept as it was when an older page doesn't send it; it can only be switched on where the server has the key
+                Tech = req.Tech == null ? old.Tech : req.Tech.Value && (tech.Available || old.Tech),
             };
             var what = RulesDiff(old, nu);
-            if (what.Count == 0) return Results.Ok(RulesJson(c, old));
+            if (what.Count == 0) return Results.Ok(RulesJson(c, old, tech));
             nu.Log = old.Log.Append(new ProcRulesLogDoc { Name = c.Name, Email = c.Email, At = DateTime.UtcNow, What = string.Join("; ", what) }).TakeLast(200).ToList();
             await db.ProcCheckRules.ReplaceOneAsync(x => x.Id == c.Ws, nu, new ReplaceOptions { IsUpsert = true });
-            return Results.Ok(RulesJson(c, nu));
+            return Results.Ok(RulesJson(c, nu, tech));
         });
     }
 
-    private static object RulesJson(Ctx c, ProcCheckRules? r) => new
+    private static object RulesJson(Ctx c, ProcCheckRules? r, TechHost tech) => new
     {
         rules = r == null ? null : new { on = r.On, level = r.Level, verbs = r.Verbs, vague = r.Vague, maxWords = r.MaxWords },
         house = HouseJson(r),
         types = (r?.Types ?? new()).Select(t => new { type = t.Type, checkers = t.Checkers, reviewers = t.Reviewers.Select(Person), approvers = t.Approvers.Select(Person), reviewDays = t.ReviewDays, approveDays = t.ApproveDays }),
-        typeNames = TypeNames, canEdit = c.Can("own"), tech = TechReviewOn,
+        typeNames = TypeNames, canEdit = c.Can("own"),
+        // tech: the review runs; techAvail: the server has the AI service's key; techSet: the company's switch
+        tech = TechOn(tech, r), techAvail = tech.Available, techSet = r?.Tech == true,
         log = (r?.Log ?? new()).AsEnumerable().Reverse().Take(20).Select(x => new { by = new { name = x.Name, email = x.Email }, at = Utc(x.At), what = x.What }),
     };
 
@@ -148,6 +150,7 @@ public static partial class ProcedureEndpoints
         if ((a.Num.Length > 0 ? a.Num : "dec") != (b.Num.Length > 0 ? b.Num : "dec")) w.Add($"numbering {N(b.Num)}");
         string L(List<ProcLabelDoc> ls) => ls.Count == 0 ? "Warning, Caution, Note" : string.Join(", ", ls.Select(l => l.Name + (l.Means.Length > 0 ? $" ({l.Means})" : "")));
         if (L(a.Labels) != L(b.Labels)) w.Add($"warning labels {L(b.Labels)}");
+        if (a.Tech != b.Tech) w.Add($"technical review (AI) {(b.Tech ? "on" : "off")}");
         string T(ProcTypeDefDoc t) => $"{t.Checkers} checker{(t.Checkers == 1 ? "" : "s")}; reviewers {string.Join(", ", t.Reviewers.Select(x => x.Name))}; approvers {string.Join(", ", t.Approvers.Select(x => x.Name))}; {t.ReviewDays} and {t.ApproveDays} days";
         foreach (var name in TypeNames)
         {

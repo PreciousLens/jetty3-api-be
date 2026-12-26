@@ -33,7 +33,9 @@ public static partial class ProcedureEndpoints
     public record NewHazard(string? Title, string? Text);
     public record NewRef(string? Kind, string? Text);
     public record NewOverview(string[]? Purpose, string[]? Prerequisites, string? Start, string? End, NewHazard[]? Hazards, string? Ppe, NewRef[]? References);
-    public record NewContent(string? OverviewNum, NewOverview? Overview, NewSection[]? Sections, NewStep[]? Steps);
+    public record NewContent(string? OverviewNum, NewOverview? Overview, NewSection[]? Sections, NewStep[]? Steps, string? Num = null);
+    /// <summary>a numbering style as stored ("" = the house style)</summary>
+    internal static string NumOf(string? s) => s is "dec" or "alpha" or "chalpha" ? s : "";
     public record NewBody(string? Cid, string? Start, string? Route, string? From, string? Title, string? Code, string? Type, string? Originator,
         string? Rev, string? ApprovedOn, string[]? ApprovedBy, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? File, NewContent? Content);
     private const int MaxSteps = 2000, MaxSections = 200;
@@ -208,6 +210,7 @@ public static partial class ProcedureEndpoints
 
     private static async Task<object> DetailAsync(MongoStore db, Ctx c, Procedure p, ProcRun? r)
     {
+        var num = p.Num.Length > 0 ? p.Num : NumOf((await RulesOfAsync(db, c.Ws))?.Num) is { Length: > 0 } hn ? hn : "dec";
         var tags = await db.ProcPeople.Find(x => x.WorkspaceId == c.Ws && x.Roles.Count > 0).ToListAsync();
         var emails = tags.Select(t => t.Email).ToList();
         var names = (await db.Users.Find(x => emails.Contains(x.Email)).Project(x => new { x.Email, x.DisplayName }).ToListAsync())
@@ -234,7 +237,7 @@ public static partial class ProcedureEndpoints
             proc = new
             {
                 id = p.Id, code = p.Code, title = p.Title, rev = p.Rev, type = p.Type, status = p.Status, signedPdf = p.SignedPdf.Length > 0, route = p.Route,
-                overviewNum = p.OverviewNum, sections = p.Sections.Select(x => new { key = x.Key, title = x.Title }), steps = p.Steps.Select(Step),
+                overviewNum = p.OverviewNum, num, sections = p.Sections.Select(x => new { key = x.Key, title = x.Title }), steps = p.Steps.Select(Step),
                 overview = p.Overview == null ? null : new
                 {
                     purpose = p.Overview.Purpose, prerequisites = p.Overview.Prerequisites,
@@ -1015,6 +1018,7 @@ public static partial class ProcedureEndpoints
             foreach (var st in steps) if (st.After.Length > 0 && steps.All(y => y.Ref != st.After)) st.After = "";
             p.Sections = secs.Where(sx => steps.Any(st => st.Section == sx.Key)).ToList(); p.Steps = steps;
             p.OverviewNum = Clean(ct.OverviewNum, 12) is { Length: > 0 } on ? on : "1";
+            p.Num = NumOf(ct.Num) is { Length: > 0 } nm ? nm : "dec"; // an import keeps its document's numbering
             var o = ct.Overview;
             p.Overview = o == null ? null : new ProcOverviewDoc
             {

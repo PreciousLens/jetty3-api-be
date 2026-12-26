@@ -41,6 +41,8 @@ public static partial class ProcedureEndpoints
                     p.ApprovedOn = now.ToString("yyyy-MM-dd"); p.ApprovedBy = p.Approvers.ToList();
                     p.NextReview = now.AddMonths(ReviewMonthsOf(p.Type)).ToString("yyyy-MM-dd");
                     p.Rev = await ApprovedRevAsync(db, p);
+                    // the numbering is fixed as it was signed, so runs match the document even if the house style changes later
+                    if (p.Num.Length == 0) p.Num = NumOf((await RulesOfAsync(db, p.WorkspaceId))?.Num) is { Length: > 0 } hn ? hn : "dec";
                     detail = $"approved as Rev {p.Rev}";
                 }
                 else { p.Approver = next; detail = $"waiting for {next.Name}"; }
@@ -60,7 +62,7 @@ public static partial class ProcedureEndpoints
             var filter = F.Eq(x => x.Id, p.Id) & F.Eq(x => x.Status, "awaiting_approval") & (ver == 0 ? F.Or(F.Eq("version", 0), F.Exists("version", false)) : F.Eq(x => x.Version, ver));
             var up = Builders<Procedure>.Update.Set(x => x.Status, p.Status).Set(x => x.StatusAt, p.StatusAt).Set(x => x.Approvals, p.Approvals)
                 .Set(x => x.Approver, p.Approver).Set(x => x.Reviewer, p.Reviewer).Set(x => x.Threads, p.Threads).Set(x => x.OpenItems, p.OpenItems)
-                .Set(x => x.ApprovedOn, p.ApprovedOn).Set(x => x.ApprovedBy, p.ApprovedBy).Set(x => x.NextReview, p.NextReview).Set(x => x.Rev, p.Rev).Set(x => x.Version, ver + 1);
+                .Set(x => x.ApprovedOn, p.ApprovedOn).Set(x => x.ApprovedBy, p.ApprovedBy).Set(x => x.NextReview, p.NextReview).Set(x => x.Rev, p.Rev).Set(x => x.Num, p.Num).Set(x => x.Version, ver + 1);
             var res = await db.Procedures.UpdateOneAsync(filter, up);
             if (res.MatchedCount == 0) continue; // someone else acted at the same moment: read again and retry
             p.Version = ver + 1;

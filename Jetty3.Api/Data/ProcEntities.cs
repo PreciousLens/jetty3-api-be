@@ -144,6 +144,9 @@ public class Procedure
     [BsonElement("signedPdf"), BsonIgnoreIfDefault] public string SignedPdf { get; set; } = "";
     [BsonElement("prevRev"), BsonIgnoreIfDefault] public string PrevRev { get; set; } = "";
     [BsonElement("overviewNum")] public string OverviewNum { get; set; } = "1";
+    /// <summary>how this procedure's steps are numbered: "" follows the company's house style; "dec", "alpha" or "chalpha" is
+    /// its own (an import keeps its document's style; final approval fixes it so runs match the signed document)</summary>
+    [BsonElement("num"), BsonIgnoreIfDefault] public string Num { get; set; } = "";
     [BsonElement("overview"), BsonIgnoreIfNull] public ProcOverviewDoc? Overview { get; set; }
     [BsonElement("sections")] public List<ProcSectionDoc> Sections { get; set; } = new();
     [BsonElement("steps")] public List<ProcStepDoc> Steps { get; set; } = new();

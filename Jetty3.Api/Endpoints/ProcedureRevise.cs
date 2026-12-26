@@ -76,7 +76,7 @@ public static partial class ProcedureEndpoints
             WorkspaceId = ws, Code = src.Code, Title = src.Title, Type = src.Type, Phase = src.Phase, Rev = NextRev(src.Rev), Status = "draft", StatusAt = now, EditedAt = now,
             Owner = src.Owner ?? me, Author = me, Route = "draft", Start = "revision", CopiedFrom = src.Id, RevOf = src.Id, CreatedBy = c.Email, Cid = cid,
             Reviewers = src.Reviewers.Where(r => !Same(r.Email, c.Email)).ToList(), Approvers = src.Approvers.Where(r => !Same(r.Email, c.Email)).ToList(),
-            ReviewDays = src.ReviewDays, ApproveDays = src.ApproveDays, OverviewNum = src.OverviewNum,
+            ReviewDays = src.ReviewDays, ApproveDays = src.ApproveDays, OverviewNum = src.OverviewNum, Num = src.Num,
             Overview = src.Overview == null ? null : Copy(src.Overview),
             Sections = src.Sections.Select(Copy).ToList(), Steps = src.Steps.Select(Copy).ToList(),
         };
@@ -119,8 +119,9 @@ public static partial class ProcedureEndpoints
         var roles = x.Roles.Count > 0 ? x.Roles.ToList() : new List<string> { "field" };
         var rd = x.Reading == null ? null : new ProcReadingDoc { Label = x.Reading.Label, Unit = x.Reading.Unit, Min = x.Reading.Min, Max = x.Reading.Max, NoMin = x.Reading.NoMin, NoMax = x.Reading.NoMax };
         static string R(ProcReadingDoc? r) => r == null ? "" : $"{r.Label}|{r.Unit}|{(r.NoMin ? "" : r.Min)}|{(r.NoMax ? "" : r.Max)}";
-        var same = s.Text == x.Text && string.Join(",", s.Roles ?? new List<string> { s.Role }) == string.Join(",", roles) && s.Other == x.Other && s.Info == x.Info && R(s.Reading) == R(rd) && s.SavedName == x.Name;
-        s.Text = x.Text; s.Roles = roles; s.Role = roles[0]; s.Other = roles.Contains("super") ? x.Other : ""; s.Info = x.Info; s.Reading = rd; s.SavedName = x.Name;
+        var other = roles.Contains("super") ? x.Other ?? "" : ""; // compare with what is applied, not the library's leftover
+        var same = s.Text == x.Text && string.Join(",", s.Roles ?? new List<string> { s.Role }) == string.Join(",", roles) && (s.Other ?? "") == other && (s.Info ?? "") == (x.Info ?? "") && R(s.Reading) == R(rd) && s.SavedName == x.Name;
+        s.Text = x.Text; s.Roles = roles; s.Role = roles[0]; s.Other = other; s.Info = x.Info ?? ""; s.Reading = rd; s.SavedName = x.Name;
         return !same;
     }
 }

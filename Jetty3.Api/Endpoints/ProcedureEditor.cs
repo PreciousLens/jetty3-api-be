@@ -20,7 +20,7 @@ public static partial class ProcedureEndpoints
         bool? HoldPoint, bool? Verify, string? Starts, string[][]? Table, EdPicB[]? Pics, EdFileB[]? Files, string[]? Links, string? Flag, bool? Pid, bool? RvDel = null, string? Saved = null);
     public record EdSectionB(string? Id, string? Ch, string? Title, string[]? Init, string[]? Fin, EdStepB[]? Steps);
     public record EdOverviewB(string? Summary, string? Purpose, string[]? Prereq, string? Start, string? End, string[]? Haz, string[]? Refs, string? Ppe);
-    public record EdDocB(string? OverviewNum, EdOverviewB? Overview, EdSectionB[]? Sections);
+    public record EdDocB(string? OverviewNum, EdOverviewB? Overview, EdSectionB[]? Sections, string? Num = null);
     public record SaveBody(int? Version, string? Title, EdDocB? Doc);
     public record DismissBody(string[]? Keys);
     public record SendBody(string? Cid, int? Version, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? Note);
@@ -109,6 +109,7 @@ public static partial class ProcedureEndpoints
         return new
             {
                 overviewNum = p.OverviewNum.Length > 0 ? p.OverviewNum : "1–3",
+                num = p.Num.Length > 0 ? p.Num : null,
                 overview = new
                 {
                     summary = o.Summary, purpose = string.Join("\n\n", o.Purpose), prereq = o.Prerequisites, start = o.Start, end = o.End,
@@ -181,9 +182,10 @@ public static partial class ProcedureEndpoints
         await SavedNamesAsync(db, c, steps);
         var title = Clean(req.Title, 200); if (title.Length == 0) title = p.Title;
         var on = Clean(d.OverviewNum, 12); if (on.Length == 0) on = p.OverviewNum;
+        var num = d.Num == null ? p.Num : NumOf(d.Num);
         var now = DateTime.UtcNow;
         var res = await db.Procedures.UpdateOneAsync(SameDraft(p.Id, ver), Builders<Procedure>.Update
-            .Set(x => x.Title, title).Set(x => x.OverviewNum, on).Set(x => x.Overview, ov).Set(x => x.Sections, secs).Set(x => x.Steps, steps)
+            .Set(x => x.Title, title).Set(x => x.OverviewNum, on).Set(x => x.Num, num).Set(x => x.Overview, ov).Set(x => x.Sections, secs).Set(x => x.Steps, steps)
             .Set(x => x.EditedAt, now).Set(x => x.Version, ver + 1));
         if (res.MatchedCount == 0) return Conflict("Someone else saved this draft while you were editing. Reload to see their changes.");
         return Results.Ok(new { version = ver + 1, editedAt = Utc(now) });

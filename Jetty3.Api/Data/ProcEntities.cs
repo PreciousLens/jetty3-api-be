@@ -128,6 +128,36 @@ public class ProcOverviewDoc
     [BsonElement("hazards")] public List<ProcHazardDoc> Hazards { get; set; } = new();
     [BsonElement("ppe")] public string Ppe { get; set; } = "";
     [BsonElement("references")] public List<ProcReferenceDoc> References { get; set; } = new();
+    /// <summary>an imported document's numbered front parts ("4 Initial Start-up"), kept as the document has them</summary>
+    [BsonElement("parts"), BsonIgnoreIfNull] public List<ProcPartDoc>? Parts { get; set; }
+    /// <summary>an imported document's appendices: drawings (files), registers (tables), logs</summary>
+    [BsonElement("apps"), BsonIgnoreIfNull] public List<ProcAppDoc>? Apps { get; set; }
+}
+
+/// <summary>a block of an imported front part or appendix: t is p, h, li, table, pic or file</summary>
+public class ProcBlockDoc
+{
+    [BsonElement("t")] public string T { get; set; } = "p";
+    [BsonElement("text"), BsonIgnoreIfDefault] public string Text { get; set; } = "";
+    [BsonElement("head"), BsonIgnoreIfNull] public List<string>? Head { get; set; }
+    [BsonElement("rows"), BsonIgnoreIfNull] public List<List<string>>? Rows { get; set; }
+    [BsonElement("file"), BsonIgnoreIfNull] public DryFile? File { get; set; }
+    [BsonElement("cap"), BsonIgnoreIfDefault] public string Cap { get; set; } = "";
+}
+public class ProcPartDoc
+{
+    [BsonElement("n")] public string N { get; set; } = "";
+    [BsonElement("title")] public string Title { get; set; } = "";
+    [BsonElement("kind")] public string Kind { get; set; } = "other";
+    [BsonElement("blocks")] public List<ProcBlockDoc> Blocks { get; set; } = new();
+}
+public class ProcAppDoc
+{
+    [BsonElement("id")] public string Id { get; set; } = "";
+    [BsonElement("key")] public string Key { get; set; } = "";
+    [BsonElement("title")] public string Title { get; set; } = "";
+    [BsonElement("kind")] public string Kind { get; set; } = "text";
+    [BsonElement("blocks")] public List<ProcBlockDoc> Blocks { get; set; } = new();
 }
 
 /// <summary>A procedure revision. An approved revision is never edited: a change is a new revision.</summary>

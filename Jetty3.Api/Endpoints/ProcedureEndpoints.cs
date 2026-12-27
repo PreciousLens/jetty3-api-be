@@ -246,6 +246,8 @@ public static partial class ProcedureEndpoints
                     hazards = p.Overview.Hazards.Select(h => new { title = h.Title, text = h.Text }),
                     ppe = p.Overview.Ppe.Length > 0 ? p.Overview.Ppe : null,
                     references = p.Overview.References.Select(x => new { kind = x.Kind, text = x.Text }),
+                    parts = p.Overview.Parts is { Count: > 0 } ps ? ps.Select(x => new { n = x.N, title = x.Title, kind = x.Kind, blocks = x.Blocks.Select(BlockJson) }) : null,
+                    apps = p.Overview.Apps is { Count: > 0 } aps ? aps.Select(x => new { id = x.Id, key = x.Key, title = x.Title, kind = x.Kind, blocks = x.Blocks.Select(BlockJson) }) : null,
                 },
             },
             run = r == null ? null : new
@@ -992,7 +994,11 @@ public static partial class ProcedureEndpoints
                 // a document mapped by the structured reader (brief 9.4aq) arrives as the editor's document: the same checks as a save
                 if (idoc.Sections == null || idoc.Sections.Length == 0 || idoc.Sections.All(z => z?.Steps is not { Length: > 0 })) return Bad("The document had no steps.");
                 if (idoc.Sections.Length > MaxSections || idoc.Sections.Sum(z => z?.Steps?.Length ?? 0) > MaxSteps) return Bad("The document is too long to import.");
-                var (berr, bsecs, bsteps, bov) = Build(p, idoc, new Dictionary<string, DryFile>(), import: true);
+                // the Overview pictures and appendix drawings the caller uploaded for it (name and size from storage)
+                var bwant = BlockFileIds(idoc).Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => f!).Distinct().Take(200).ToList();
+                var bhad = bwant.Count == 0 ? new Dictionary<string, DryFile>() : (await db.Files.Find(x => bwant.Contains(x.Id) && x.UploadedBy == c.Email)
+                    .Project(x => new DryFile { Id = x.Id, Name = x.FileName, Type = x.ContentType, Size = x.Size }).ToListAsync()).ToDictionary(f => f.Id);
+                var (berr, bsecs, bsteps, bov) = Build(p, idoc, bhad, import: true);
                 if (berr != null) return Bad(berr);
                 p.Sections = bsecs; p.Steps = bsteps; p.Overview = bov;
                 p.OverviewNum = Clean(idoc.OverviewNum, 12) is { Length: > 0 } ion ? ion : "1";

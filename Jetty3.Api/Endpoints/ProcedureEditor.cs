@@ -20,8 +20,12 @@ public static partial class ProcedureEndpoints
     public record EdStepB(string? Id, string? Text, string[]? Roles, string? Other, string? Info, EdNoteB[]? Notes, EdReadingB? Reading, bool? Photo, bool? Comment,
         bool? HoldPoint, bool? Verify, string? Starts, string[][]? Table, EdPicB[]? Pics, EdFileB[]? Files, string[]? Links, string? Flag, bool? Pid, bool? RvDel = null, string? Saved = null);
     public record EdSectionB(string? Id, string? Ch, string? Title, string[]? Init, string[]? Fin, EdStepB[]? Steps, EdNoteB[]? Notes = null, string? InitLabel = null, string? FinLabel = null);
-    public record EdOverviewB(string? Summary, string? Purpose, string[]? Prereq, string? Start, string? End, string[]? Haz, string[]? Refs, string? Ppe);
-    public record EdDocB(string? OverviewNum, EdOverviewB? Overview, EdSectionB[]? Sections, string? Num = null);
+    public record EdBlockB(string? T, string? Text, string[]? Head, string[][]? Rows, EdFileB? File, string? Cap);
+    public record EdPartB(string? N, string? Title, string? Kind, EdBlockB[]? Blocks);
+    public record EdAppB(string? Id, string? Key, string? Title, string? Kind, EdBlockB[]? Blocks);
+    /// <summary>Parts and Apps: an imported document's front parts and appendices (import b); null keeps what is stored</summary>
+    public record EdOverviewB(string? Summary, string? Purpose, string[]? Prereq, string? Start, string? End, string[]? Haz, string[]? Refs, string? Ppe, EdPartB[]? Parts = null);
+    public record EdDocB(string? OverviewNum, EdOverviewB? Overview, EdSectionB[]? Sections, string? Num = null, EdAppB[]? Apps = null);
     public record SaveBody(int? Version, string? Title, EdDocB? Doc);
     public record DismissBody(string[]? Keys);
     public record SendBody(string? Cid, int? Version, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? Note);
@@ -30,6 +34,26 @@ public static partial class ProcedureEndpoints
     private static readonly string[] NoteKinds = { "danger", "warning", "caution", "note" };
     private static readonly Regex ChRe = new(@"^[A-Za-z0-9]{0,6}$"), IdRe = new(@"^[A-Za-z0-9_.\-]{1,60}$"), SchemeRe = new(@"^[a-z][a-z0-9+.\-]*:", RegexOptions.IgnoreCase);
     private const int MaxNotes = 20, MaxPics = 30, MaxStepFiles = 20, MaxLinks = 20, MaxRows = 60, MaxCols = 20, MaxLines = 100;
+    private const int MaxParts = 20, MaxApps = 30, MaxBlocks = 200, MaxBlockRows = 200, MaxBlockCols = 12;
+    private static readonly string[] BlockKinds = { "p", "h", "li", "table", "pic", "file" }, PartKinds = { "safety", "appendices", "docs", "strategy", "sketch", "other" }, AppKinds = { "file", "table", "log", "text" };
+    private static readonly Regex AppKeyRe = new(@"^[A-Z]?\d{0,2}[A-Z]?$");
+
+    private static object BlockJson(ProcBlockDoc b) => new { t = b.T, text = b.Text.Length > 0 ? b.Text : null, head = b.Head, rows = b.Rows, file = b.File == null ? null : FileJson(b.File), cap = b.Cap.Length > 0 ? b.Cap : null };
+    /// <summary>the files of the front parts and appendices</summary>
+    private static IEnumerable<DryFile> PartFiles(ProcOverviewDoc? o) =>
+        o == null ? Enumerable.Empty<DryFile>() : (o.Parts ?? new()).SelectMany(x => x.Blocks).Concat((o.Apps ?? new()).SelectMany(x => x.Blocks)).Where(b => b.File != null).Select(b => b.File!);
+    private static IEnumerable<string?> BlockFileIds(EdDocB d) =>
+        (d.Overview?.Parts ?? Array.Empty<EdPartB>()).Where(x => x != null).SelectMany(x => x.Blocks ?? Array.Empty<EdBlockB>())
+            .Concat((d.Apps ?? Array.Empty<EdAppB>()).Where(x => x != null).SelectMany(x => x.Blocks ?? Array.Empty<EdBlockB>())).Select(b => b?.File?.Id);
+    /// <summary>blocks from the client: known kinds, text and tables cut to size, pictures and files only the draft may use</summary>
+    private static List<ProcBlockDoc> Blocks(EdBlockB[]? bs, Func<string?, DryFile?> fileOf) =>
+        (bs ?? Array.Empty<EdBlockB>()).Where(b => b != null && BlockKinds.Contains(b.T)).Take(MaxBlocks).Select(b => b.T switch
+        {
+            "table" => new ProcBlockDoc { T = "table", Head = (b.Head ?? Array.Empty<string>()).Take(MaxBlockCols).Select(x => Clean(x, 500)).ToList(),
+                Rows = (b.Rows ?? Array.Empty<string[]>()).Where(r => r != null).Take(MaxBlockRows).Select(r => r.Take(MaxBlockCols).Select(x => Clean(x, 2000)).ToList()).ToList() },
+            "pic" or "file" => fileOf(b.File?.Id) is { } f ? new ProcBlockDoc { T = b.T!, File = f, Cap = Clean(b.Cap, 500) } : null,
+            _ => new ProcBlockDoc { T = b.T!, Text = Clean(b.Text, MaxText) },
+        }).Where(b => b != null && (b.T is "table" or "pic" or "file" || b.Text.Length > 0)).Select(b => b!).ToList();
 
     /// <summary>a reading outside its limits; a limit that isn't set yet (a draft) doesn't count</summary>
     private static bool OutOf(ProcReadingDoc rd, double v) => (!rd.NoMin && v < rd.Min) || (!rd.NoMax && v > rd.Max);
@@ -118,7 +142,9 @@ public static partial class ProcedureEndpoints
                 {
                     summary = o.Summary, purpose = string.Join("\n\n", o.Purpose), prereq = o.Prerequisites, start = o.Start, end = o.End,
                     haz = o.Hazards.Select(HazLine), refs = o.References.Select(RefLine), ppe = o.Ppe.Length > 0 ? o.Ppe : null,
+                    parts = o.Parts is { Count: > 0 } ps ? ps.Select(x => new { n = x.N, title = x.Title, kind = x.Kind, blocks = x.Blocks.Select(BlockJson) }) : null,
                 },
+                apps = o.Apps is { Count: > 0 } aps ? aps.Select(x => new { id = x.Id, key = x.Key, title = x.Title, kind = x.Kind, blocks = x.Blocks.Select(BlockJson) }) : null,
                 sections = p.Sections.Select(s => new
                 {
                     id = SecId(s), ch = s.Ch ?? ChOf(s.Key), title = s.Title, init = s.Init ?? new(), fin = s.Fin ?? new(),
@@ -161,7 +187,7 @@ public static partial class ProcedureEndpoints
 
     /// <summary>the files a draft already has, by id</summary>
     private static Dictionary<string, DryFile> FilesOf(Procedure p) =>
-        p.Steps.SelectMany(s => (s.Pics ?? new()).Select(x => x.File).Concat(s.Files ?? new())).GroupBy(f => f.Id).ToDictionary(g => g.Key, g => g.First());
+        p.Steps.SelectMany(s => (s.Pics ?? new()).Select(x => x.File).Concat(s.Files ?? new())).Concat(PartFiles(p.Overview)).GroupBy(f => f.Id).ToDictionary(g => g.Key, g => g.First());
 
     private static async Task<IResult> SaveAsync(string ws, string id, SaveBody req, MongoStore db, AccessService access, HttpContext http)
     {
@@ -179,6 +205,7 @@ public static partial class ProcedureEndpoints
         var had = FilesOf(p);
         var want = d.Sections.SelectMany(s => s?.Steps ?? Array.Empty<EdStepB>()).Where(x => x != null)
             .SelectMany(x => (x.Pics ?? Array.Empty<EdPicB>()).Select(pc => pc?.File?.Id).Concat((x.Files ?? Array.Empty<EdFileB>()).Select(f => f?.Id)))
+            .Concat(BlockFileIds(d))
             .Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => f!).Distinct().Where(f => !had.ContainsKey(f)).ToList();
         if (want.Count > 500) return Bad("Too many pictures and documents.");
         var fresh = want.Count == 0 ? new() : await db.Files.Find(x => want.Contains(x.Id) && x.UploadedBy == c.Email)
@@ -284,7 +311,19 @@ public static partial class ProcedureEndpoints
             Prerequisites = Ls(ob.Prereq, 1000), Start = Clean(ob.Start, MaxText), End = Clean(ob.End, MaxText), Ppe = ob.Ppe == null ? oo.Ppe : Clean(ob.Ppe, 2000),
             Hazards = Ls(ob.Haz, 2000).Select(h => haz.TryGetValue(h, out var e) ? e : new ProcHazardDoc { Text = h }).ToList(),
             References = Ls(ob.Refs, 500).Select(h => refs.TryGetValue(h, out var e) ? e : new ProcReferenceDoc { Text = h }).ToList(),
+            Parts = oo.Parts, Apps = oo.Apps,
         };
+        // the imported front parts and appendices: null keeps what is stored (the editor shows them read-only)
+        if (ob?.Parts != null)
+            ov.Parts = ob.Parts.Where(x => x != null).Take(MaxParts).Select(x => new ProcPartDoc { N = Clean(x.N, 6), Title = Clean(x.Title, 200),
+                Kind = PartKinds.Contains(x.Kind) ? x.Kind! : "other", Blocks = Blocks(x.Blocks, FileOf) }).ToList() is { Count: > 0 } pl ? pl : null;
+        if (d.Apps != null)
+        {
+            var al = d.Apps.Where(x => x != null).Take(MaxApps).Select(x => new ProcAppDoc { Id = Uid(x.Id, "app"), Key = Clean(x.Key, 4).ToUpperInvariant() is var k && AppKeyRe.IsMatch(k) ? k : "",
+                Title = Clean(x.Title, 200), Kind = AppKinds.Contains(x.Kind) ? x.Kind! : "text", Blocks = Blocks(x.Blocks, FileOf) }).ToList();
+            if (ob == null) ov = new ProcOverviewDoc { Summary = oo.Summary, Purpose = oo.Purpose, Prerequisites = oo.Prerequisites, Start = oo.Start, End = oo.End, Hazards = oo.Hazards, Ppe = oo.Ppe, References = oo.References, Parts = oo.Parts };
+            ov.Apps = al.Count > 0 ? al : null;
+        }
         return (null, secs, steps, ov);
     }
 

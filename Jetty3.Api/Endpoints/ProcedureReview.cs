@@ -15,7 +15,7 @@ namespace Jetty3.Api.Endpoints;
 public static partial class ProcedureEndpoints
 {
     public record ReviewBody(string? Act, string? Cid, string? Id, string? Step, string? Type, string? Text, string? Why,
-        double? Min, double? Max, bool? Hp, string[]? Roles, string? Other, EdNoteB? Note, EdPicB? Pic, string? Kind = null, string[]? Ids = null, TrackItemB[]? Items = null, bool? On = null);
+        double? Min, double? Max, bool? Hp, string[]? Roles, string? Other, EdNoteB? Note, EdPicB? Pic, string? Kind = null, string[]? Ids = null, TrackItemB[]? Items = null, bool? On = null, string[]? Approvers = null);
 
     private static readonly string[] SugTypes = { "text", "limit", "hp", "roles", "add", "del", "note", "pic" };
     private const int MaxSugs = 600, MaxThreads = 600, MaxReplies = 100, MaxAgrees = 3000;
@@ -77,7 +77,7 @@ public static partial class ProcedureEndpoints
             author = p.Author == null ? null : Person(p.Author),
             reviewers = p.Reviewers.Select(r => new { name = r.Name, email = r.Email, done = RevDoneBy(p, r.Email) }),
             approvers = p.Approvers.Select(Person),
-            approvals = p.Approvals.Select(a => new { name = a.Name, email = a.Email, at = Utc(a.At) }),
+            approvals = p.Approvals.Select(a => new { name = a.Name, email = a.Email, at = Utc(a.At), comment = a.Comment.Length > 0 ? a.Comment : null }),
             approveDue = p.ApproveDue == null ? null : Utc(p.ApproveDue), approvedOn = p.ApprovedOn.Length > 0 ? p.ApprovedOn : null,
         },
         doc = DocJson(p),
@@ -144,6 +144,8 @@ public static partial class ProcedureEndpoints
                 .Project(x => new DryFile { Id = x.Id, Name = x.FileName, Type = x.ContentType, Size = x.Size }).FirstOrDefaultAsync();
             if (pic == null) return Bad("Add the picture first.");
         }
+        // Send for Approval can confirm or change the approvers (9.4ao, screen 72i): checked like at Send for Review
+        var members = act == "to_approval" && req.Approvers != null ? await MembersAsync(db, ws) : null;
         for (var attempt = 0; attempt < 4; attempt++)
         {
             var p = await ProcAsync(db, c, id); if (p == null) return Gone();
@@ -403,6 +405,13 @@ public static partial class ProcedureEndpoints
                     var waiting = p.Reviewers.Where(r => !RevDoneBy(p, r.Email)).Select(r => r.Name).ToList();
                     if (waiting.Count > 0) return Conflict($"Waiting for {string.Join(" and ", waiting)} to finish reviewing.");
                     var open = OpenOf(p); if (open > 0) return Conflict($"{open} item{(open == 1 ? " is" : "s are")} still open. Answer each one first.");
+                    if (members != null)
+                    {
+                        if (req.Approvers!.All(string.IsNullOrWhiteSpace)) return Bad("Add at least one approver.");
+                        var (perr, _, ap) = CheckPeople(members, p.Reviewers.Select(r => r.Email).ToArray(), req.Approvers, p.Author?.Email ?? "", need: true);
+                        if (perr != null) return Bad(perr);
+                        p.Approvers = ap;
+                    }
                     if (p.Approvers.Count == 0) return Bad("Add an approver first.");
                     p.Status = "awaiting_approval"; p.StatusAt = now; p.Approver = p.Approvers[0]; p.Approvals = new(); p.ApproveDue = AddWorkDays(now, Math.Clamp(p.ApproveDays, 1, 60)); log = "to_approval"; logDetail = string.Join(", ", p.Approvers.Select(a => a.Name));
                     break;
@@ -421,7 +430,7 @@ public static partial class ProcedureEndpoints
             var filter = F.Eq(x => x.Id, p.Id) & F.In(x => x.Status, new[] { "in_review", "resolving" }) & (ver == 0 ? F.Or(F.Eq("version", 0), F.Exists("version", false)) : F.Eq(x => x.Version, ver));
             var up = Builders<Procedure>.Update.Set(x => x.Sugs, p.Sugs).Set(x => x.Threads, p.Threads).Set(x => x.RevDone, p.RevDone)
                 .Set(x => x.Status, p.Status).Set(x => x.StatusAt, p.StatusAt).Set(x => x.Reviewer, p.Reviewer).Set(x => x.Approver, p.Approver)
-                .Set(x => x.OpenItems, OpenOf(p)).Set(x => x.Version, ver + 1).Set(x => x.Approvals, p.Approvals).Set(x => x.ApproveDue, p.ApproveDue).Set(x => x.Agrees, p.Agrees);
+                .Set(x => x.OpenItems, OpenOf(p)).Set(x => x.Version, ver + 1).Set(x => x.Approvals, p.Approvals).Set(x => x.ApproveDue, p.ApproveDue).Set(x => x.Agrees, p.Agrees).Set(x => x.Approvers, p.Approvers);
             if (docChanged) up = up.Set(x => x.Sections, secs).Set(x => x.Steps, steps).Set(x => x.Overview, ov).Set(x => x.EditedAt, now);
             var res = await db.Procedures.UpdateOneAsync(filter, up);
             if (res.MatchedCount == 0) continue; // someone else acted at the same moment: read again and retry

@@ -33,7 +33,7 @@ public static partial class ProcedureEndpoints
                 if (p.Status != "awaiting_approval") return Conflict(p.Status == "resolving" ? "It has been sent back to the author." : "It isn't waiting for approval.");
                 if (!IsApprover(c, p) || !c.Can("approve")) return No("Only its approvers can approve it.");
                 if (ApprovedBy(p, c.Email)) return Results.Ok(ReviewJson(c, p, new()));
-                p.Approvals.Add(new ProcApprovalDoc { Name = c.Name, Email = c.Email, At = now });
+                p.Approvals.Add(new ProcApprovalDoc { Name = c.Name, Email = c.Email, At = now, Comment = Clean(req.Text, MaxReason) });
                 var next = p.Approvers.FirstOrDefault(a => !ApprovedBy(p, a.Email));
                 if (next == null)
                 {

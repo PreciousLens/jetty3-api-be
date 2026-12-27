@@ -387,6 +387,8 @@ public class ProcApprovalDoc
     [BsonElement("name")] public string Name { get; set; } = "";
     [BsonElement("email")] public string Email { get; set; } = "";
     [BsonElement("at")] public DateTime At { get; set; }
+    /// <summary>the approver's optional comment (9.4ao, screen 70b)</summary>
+    [BsonElement("comment"), BsonIgnoreIfDefault] public string Comment { get; set; } = "";
 }
 
 /// <summary>A suggested change from a reviewer. Type: text | add | del | move | patch (suggesting mode, brief 9.4y), or the

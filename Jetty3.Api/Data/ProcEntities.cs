@@ -31,6 +31,8 @@ public class ProcNoteDoc
     [BsonElement("k")] public string K { get; set; } = "note";
     [BsonElement("t")] public string T { get; set; } = "";
     [BsonElement("span"), BsonIgnoreIfDefault] public int Span { get; set; }
+    /// <summary>Stable id, so review can track an edit or a deletion of this note (brief 9.4ai). Older notes have none.</summary>
+    [BsonElement("id"), BsonIgnoreIfNull] public string? Id { get; set; }
 }
 
 public class ProcPicDoc

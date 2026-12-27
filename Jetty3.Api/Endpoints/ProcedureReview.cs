@@ -115,7 +115,7 @@ public static partial class ProcedureEndpoints
                     x = x with { Reading = x.Reading with { Min = g.Min, Max = g.Max } }; break;
                 case "hp": x = x with { HoldPoint = g.Hp == true }; break;
                 case "roles": x = x with { Roles = (g.Roles ?? new()).ToArray(), Other = g.Other }; break;
-                case "note": x = x with { Notes = (x.Notes ?? Array.Empty<EdNoteB>()).Append(new EdNoteB(g.Note!.K, g.Note.T, g.Note.Span)).ToArray() }; break;
+                case "note": x = x with { Notes = (x.Notes ?? Array.Empty<EdNoteB>()).Append(new EdNoteB(g.Note!.K, g.Note.T, g.Note.Span, g.Note.Id)).ToArray() }; break;
                 case "pic": x = x with { Pics = (x.Pics ?? Array.Empty<EdPicB>()).Append(new EdPicB(new EdFileB(g.Pic!.File.Id, g.Pic.File.Name, g.Pic.File.Type, g.Pic.File.Size), g.Pic.Cap)).ToArray() }; break;
                 case "del":
                     if (secs[si].L.Count == 1) return (null, $"Deleting it would leave section {secs[si].S.Title} with no steps. Reject it, or ask for the section to be removed in a new revision.");

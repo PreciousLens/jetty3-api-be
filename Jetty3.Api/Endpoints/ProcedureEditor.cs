@@ -12,7 +12,8 @@ namespace Jetty3.Api.Endpoints;
 /// author, or someone who owns procedures, may change it, and only while it is a draft.</summary>
 public static partial class ProcedureEndpoints
 {
-    public record EdNoteB(string? K, string? T, int? Span);
+    /// <summary>Id: stable per note (9.4ai). RvDel: only in a reviewer's working copy, a submitted note they want deleted.</summary>
+    public record EdNoteB(string? K, string? T, int? Span, string? Id = null, bool? RvDel = null);
     public record EdReadingB(string? Label, string? Unit, double? Min, double? Max);
     public record EdFileB(string? Id, string? Name, string? Type, long? Size);
     public record EdPicB(EdFileB? File, string? Cap);
@@ -145,7 +146,7 @@ public static partial class ProcedureEndpoints
             new EdOverviewB(o.Summary, string.Join("\n\n", o.Purpose), o.Prerequisites.ToArray(), o.Start, o.End, o.Hazards.Select(HazLine).ToArray(), o.References.Select(RefLine).ToArray(), o.Ppe),
             p.Sections.Select(s => new EdSectionB(SecId(s), s.Ch ?? ChOf(s.Key), s.Title, (s.Init ?? new()).ToArray(), (s.Fin ?? new()).ToArray(),
                 p.Steps.Where(x => x.Section == s.Key).Select(x => new EdStepB(StepId(x), x.Text, (x.Roles is { Count: > 0 } rl ? rl : new List<string> { x.Role }).ToArray(), x.Other, x.Info,
-                    (x.Notes ?? (x.Caution.Length > 0 ? new List<ProcNoteDoc> { new() { K = "caution", T = x.Caution } } : new())).Select(n => new EdNoteB(n.K, n.T, n.Span)).ToArray(),
+                    (x.Notes ?? (x.Caution.Length > 0 ? new List<ProcNoteDoc> { new() { K = "caution", T = x.Caution } } : new())).Select(n => new EdNoteB(n.K, n.T, n.Span, n.Id)).ToArray(),
                     x.Reading == null ? null : new EdReadingB(x.Reading.Label, x.Reading.Unit, x.Reading.NoMin ? null : x.Reading.Min, x.Reading.NoMax ? null : x.Reading.Max),
                     x.Photo, x.Note, x.HoldPoint, x.Verify, x.Free ? "none" : x.After.Length > 0 && idOfRef.TryGetValue(x.After, out var a) ? a : "prev",
                     x.Table?.Select(r => r.ToArray()).ToArray(), (x.Pics ?? new()).Select(pc => new EdPicB(F(pc.File), pc.Cap)).ToArray(),
@@ -226,8 +227,9 @@ public static partial class ProcedureEndpoints
                     if (lo > hi) return Fail($"Step {r}: the lowest limit is above the highest.");
                     rd = new ProcReadingDoc { Label = Clean(nr.Label, 80), Unit = Clean(nr.Unit, 20), Min = lo ?? 0, Max = hi ?? 0, NoMin = lo == null, NoMax = hi == null };
                 }
-                var notes = (x.Notes ?? Array.Empty<EdNoteB>()).Where(z => z != null).Take(MaxNotes)
-                    .Select(z => new ProcNoteDoc { K = NoteKinds.Contains(z.K) ? z.K! : "note", T = Clean(z.T, MaxText), Span = Math.Clamp(z.Span ?? 0, 0, 5) is var sp && sp > 1 ? sp : 0 }).ToList();
+                // a note keeps its id (a new one gets one); a note marked deleted in a review copy is never saved
+                var notes = (x.Notes ?? Array.Empty<EdNoteB>()).Where(z => z != null && z.RvDel != true).Take(MaxNotes)
+                    .Select(z => new ProcNoteDoc { K = NoteKinds.Contains(z.K) ? z.K! : "note", T = Clean(z.T, MaxText), Span = Math.Clamp(z.Span ?? 0, 0, 5) is var sp && sp > 1 ? sp : 0, Id = Uid(z.Id, "n") }).ToList();
                 List<List<string>>? table = null;
                 if (x.Table is { Length: > 0 } t)
                 {

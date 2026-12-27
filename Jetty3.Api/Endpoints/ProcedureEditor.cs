@@ -13,13 +13,13 @@ namespace Jetty3.Api.Endpoints;
 public static partial class ProcedureEndpoints
 {
     /// <summary>Id: stable per note (9.4ai). RvDel: only in a reviewer's working copy, a submitted note they want deleted.</summary>
-    public record EdNoteB(string? K, string? T, int? Span, string? Id = null, bool? RvDel = null);
+    public record EdNoteB(string? K, string? T, int? Span, string? Id = null, bool? RvDel = null, string[]? Covers = null);
     public record EdReadingB(string? Label, string? Unit, double? Min, double? Max);
     public record EdFileB(string? Id, string? Name, string? Type, long? Size);
     public record EdPicB(EdFileB? File, string? Cap);
     public record EdStepB(string? Id, string? Text, string[]? Roles, string? Other, string? Info, EdNoteB[]? Notes, EdReadingB? Reading, bool? Photo, bool? Comment,
         bool? HoldPoint, bool? Verify, string? Starts, string[][]? Table, EdPicB[]? Pics, EdFileB[]? Files, string[]? Links, string? Flag, bool? Pid, bool? RvDel = null, string? Saved = null);
-    public record EdSectionB(string? Id, string? Ch, string? Title, string[]? Init, string[]? Fin, EdStepB[]? Steps);
+    public record EdSectionB(string? Id, string? Ch, string? Title, string[]? Init, string[]? Fin, EdStepB[]? Steps, EdNoteB[]? Notes = null, string? InitLabel = null, string? FinLabel = null);
     public record EdOverviewB(string? Summary, string? Purpose, string[]? Prereq, string? Start, string? End, string[]? Haz, string[]? Refs, string? Ppe);
     public record EdDocB(string? OverviewNum, EdOverviewB? Overview, EdSectionB[]? Sections, string? Num = null);
     public record SaveBody(int? Version, string? Title, EdDocB? Doc);
@@ -103,6 +103,9 @@ public static partial class ProcedureEndpoints
     }
 
     /// <summary>the document in the editor's shape (the editor, preview and review pages all read this)</summary>
+    private static string SteadyLabel(string? s) => Clean(s, 20) is var l && (l is "Initial" or "Intermediate" or "Final") ? l : "";
+    private static object NoteJson(ProcNoteDoc n) => new { k = n.K, t = n.T, id = n.Id, covers = n.Covers is { Count: > 0 } c ? c : null };
+
     private static object DocJson(Procedure p)
     {
         var idOfRef = p.Steps.GroupBy(s => s.Ref).ToDictionary(g => g.Key, g => StepId(g.First()));
@@ -119,6 +122,8 @@ public static partial class ProcedureEndpoints
                 sections = p.Sections.Select(s => new
                 {
                     id = SecId(s), ch = s.Ch ?? ChOf(s.Key), title = s.Title, init = s.Init ?? new(), fin = s.Fin ?? new(),
+                    initLabel = s.InitLabel.Length > 0 ? s.InitLabel : null, finLabel = s.FinLabel.Length > 0 ? s.FinLabel : null,
+                    notes = (s.Notes ?? new()).Select(NoteJson),
                     steps = p.Steps.Where(x => x.Section == s.Key).Select(x => new
                     {
                         id = StepId(x), text = x.Text, roles = x.Roles is { Count: > 0 } rl ? rl : new List<string> { x.Role },
@@ -150,7 +155,8 @@ public static partial class ProcedureEndpoints
                     x.Reading == null ? null : new EdReadingB(x.Reading.Label, x.Reading.Unit, x.Reading.NoMin ? null : x.Reading.Min, x.Reading.NoMax ? null : x.Reading.Max),
                     x.Photo, x.Note, x.HoldPoint, x.Verify, x.Free ? "none" : x.After.Length > 0 && idOfRef.TryGetValue(x.After, out var a) ? a : "prev",
                     x.Table?.Select(r => r.ToArray()).ToArray(), (x.Pics ?? new()).Select(pc => new EdPicB(F(pc.File), pc.Cap)).ToArray(),
-                    (x.Files ?? new()).Select(F).ToArray(), (x.Links ?? new()).ToArray(), x.Flag, x.Pid, null, x.Saved)).ToArray())).ToArray());
+                    (x.Files ?? new()).Select(F).ToArray(), (x.Links ?? new()).ToArray(), x.Flag, x.Pid, null, x.Saved)).ToArray(),
+                (s.Notes ?? new()).Select(n => new EdNoteB(n.K, n.T, n.Span, n.Id, null, n.Covers?.ToArray())).ToArray(), s.InitLabel, s.FinLabel)).ToArray());
     }
 
     /// <summary>the files a draft already has, by id</summary>
@@ -194,7 +200,7 @@ public static partial class ProcedureEndpoints
 
     /// <summary>checks and numbers a document from the editor (or the stored one with a suggestion applied): sections,
     /// steps and overview ready to store. had: the files it may use.</summary>
-    private static (string? Err, List<ProcSectionDoc> Secs, List<ProcStepDoc> Steps, ProcOverviewDoc Ov) Build(Procedure p, EdDocB d, Dictionary<string, DryFile> had)
+    private static (string? Err, List<ProcSectionDoc> Secs, List<ProcStepDoc> Steps, ProcOverviewDoc Ov) Build(Procedure p, EdDocB d, Dictionary<string, DryFile> had, bool import = false)
     {
         (string?, List<ProcSectionDoc>, List<ProcStepDoc>, ProcOverviewDoc) Fail(string m) => (m, new(), new(), new());
         if (d.Sections == null || d.Sections.Length == 0) return Fail("A procedure needs at least one section.");
@@ -212,7 +218,11 @@ public static partial class ProcedureEndpoints
             if (s == null) return Fail("The draft couldn't be read.");
             var ch = Clean(s.Ch, 6); if (!ChRe.IsMatch(ch)) ch = "4";
             var k = per.GetValueOrDefault(ch) + 1; per[ch] = k; var key = ch.Length > 0 ? $"{ch}.{k}" : k.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            secs.Add(new ProcSectionDoc { Id = Uid(s.Id, "s"), Ch = ch, Key = key, Title = Clean(s.Title, 200), Init = Ls(s.Init, 1000), Fin = Ls(s.Fin, 1000) });
+            var sn = (s.Notes ?? Array.Empty<EdNoteB>()).Where(z => z != null && z.RvDel != true).Take(MaxNotes)
+                .Select(z => new ProcNoteDoc { K = NoteKinds.Contains(z.K) ? z.K! : "note", T = Clean(z.T, MaxText), Id = Uid(z.Id, "n"), Covers = z.Covers is { Length: > 0 } cv ? cv.Select(c => Clean(c, 60)).Where(c => c.Length > 0).Distinct().Take(MaxSections).ToList() : null })
+                .Where(z => z.T.Length > 0).ToList();
+            secs.Add(new ProcSectionDoc { Id = Uid(s.Id, "s"), Ch = ch, Key = key, Title = Clean(s.Title, 200), Init = Ls(s.Init, 1000), Fin = Ls(s.Fin, 1000),
+                InitLabel = SteadyLabel(s.InitLabel), FinLabel = SteadyLabel(s.FinLabel), Notes = sn.Count > 0 ? sn : null });
             var n = 0;
             foreach (var x in s.Steps ?? Array.Empty<EdStepB>())
             {
@@ -245,8 +255,8 @@ public static partial class ProcedureEndpoints
                     Reading = rd, Photo = x.Photo == true, Note = x.Comment == true, HoldPoint = x.HoldPoint == true,
                     Verify = was?.Verify ?? false, Pid = was?.Pid ?? false, Table = table,
                     // an import flag can be cleared (Mark as Checked, brief 9.3) and put back (Undo), but never added or changed from the editor
-                    Flag = orig.Length > 0 && !string.IsNullOrEmpty(x.Flag) ? orig : "",
-                    Checked = orig.Length > 0 && string.IsNullOrEmpty(x.Flag) ? orig : "",
+                    Flag = import ? Clean(x.Flag, 300) : orig.Length > 0 && !string.IsNullOrEmpty(x.Flag) ? orig : "",
+                    Checked = !import && orig.Length > 0 && string.IsNullOrEmpty(x.Flag) ? orig : "",
                     Pics = (x.Pics ?? Array.Empty<EdPicB>()).Where(z => z != null).Select(z => (F: FileOf(z.File?.Id), Cap: Clean(z.Cap, 500))).Where(z => z.F != null).Take(MaxPics)
                         .Select(z => new ProcPicDoc { File = z.F!, Cap = z.Cap }).ToList(),
                     Files = (x.Files ?? Array.Empty<EdFileB>()).Select(z => FileOf(z?.Id)).Where(z => z != null).Take(MaxStepFiles).Select(z => z!).ToList(),
@@ -258,6 +268,10 @@ public static partial class ProcedureEndpoints
                 steps.Add(st); refOf[sid] = r; starts.Add((st, Clean(x.Starts, 60)));
             }
         }
+        // a note covering other sections names sections of this document only (and only later ones)
+        var secIds = secs.Select(z => z.Id).ToList();
+        foreach (var (z, i) in secs.Select((z, i) => (z, i))) foreach (var n in z.Notes ?? new())
+            if (n.Covers != null) { n.Covers = n.Covers.Where(c => secIds.IndexOf(c) >= i).ToList(); if (n.Covers.Count < 2) n.Covers = null; }
         foreach (var (st, w) in starts) { st.Free = w == "none"; st.After = w is not ("" or "prev" or "none") && w != st.Id && refOf.TryGetValue(w, out var ar) ? ar : ""; }
 
         var oo = p.Overview ?? new ProcOverviewDoc(); var ob = d.Overview;

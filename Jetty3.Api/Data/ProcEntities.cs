@@ -33,6 +33,8 @@ public class ProcNoteDoc
     [BsonElement("span"), BsonIgnoreIfDefault] public int Span { get; set; }
     /// <summary>Stable id, so review can track an edit or a deletion of this note (brief 9.4ai). Older notes have none.</summary>
     [BsonElement("id"), BsonIgnoreIfNull] public string? Id { get; set; }
+    /// <summary>a section note that also applies to later sections (their ids), e.g. a caution "from Section E to Section H" (9.4aq)</summary>
+    [BsonElement("covers"), BsonIgnoreIfNull] public List<string>? Covers { get; set; }
 }
 
 public class ProcPicDoc
@@ -95,6 +97,11 @@ public class ProcSectionDoc
     /// <summary>initial and intermediate (final for the last section) steady conditions, one line each</summary>
     [BsonElement("init"), BsonIgnoreIfNull] public List<string>? Init { get; set; }
     [BsonElement("fin"), BsonIgnoreIfNull] public List<string>? Fin { get; set; }
+    /// <summary>the document's own wording of the boxes: "Initial", "Intermediate" or "Final" (9.4aq); empty = the house wording</summary>
+    [BsonElement("initLabel"), BsonIgnoreIfDefault] public string InitLabel { get; set; } = "";
+    [BsonElement("finLabel"), BsonIgnoreIfDefault] public string FinLabel { get; set; } = "";
+    /// <summary>notes, cautions and warnings for the whole section, shown above its steps (9.4aq)</summary>
+    [BsonElement("notes"), BsonIgnoreIfNull] public List<ProcNoteDoc>? Notes { get; set; }
 }
 
 public class ProcHazardDoc

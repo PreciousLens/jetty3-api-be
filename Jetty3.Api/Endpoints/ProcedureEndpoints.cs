@@ -33,7 +33,7 @@ public static partial class ProcedureEndpoints
     public record NewHazard(string? Title, string? Text);
     public record NewRef(string? Kind, string? Text);
     public record NewOverview(string[]? Purpose, string[]? Prerequisites, string? Start, string? End, NewHazard[]? Hazards, string? Ppe, NewRef[]? References);
-    public record NewContent(string? OverviewNum, NewOverview? Overview, NewSection[]? Sections, NewStep[]? Steps, string? Num = null);
+    public record NewContent(string? OverviewNum, NewOverview? Overview, NewSection[]? Sections, NewStep[]? Steps, string? Num = null, EdDocB? Doc = null);
     /// <summary>a numbering style as stored ("" = the house style)</summary>
     internal static string NumOf(string? s) => s is "dec" or "alpha" or "chalpha" ? s : "";
     public record NewBody(string? Cid, string? Start, string? Route, string? From, string? Title, string? Code, string? Type, string? Originator,
@@ -237,7 +237,8 @@ public static partial class ProcedureEndpoints
             proc = new
             {
                 id = p.Id, code = p.Code, title = p.Title, rev = p.Rev, type = p.Type, status = p.Status, signedPdf = p.SignedPdf.Length > 0, route = p.Route,
-                overviewNum = p.OverviewNum, num, sections = p.Sections.Select(x => new { key = x.Key, title = x.Title }), steps = p.Steps.Select(Step),
+                overviewNum = p.OverviewNum, num, sections = p.Sections.Select(x => new { key = x.Key, title = x.Title, id = SecId(x),
+                    notes = (x.Notes ?? new()).Select(NoteJson), initLabel = x.InitLabel.Length > 0 ? x.InitLabel : null, finLabel = x.FinLabel.Length > 0 ? x.FinLabel : null }), steps = p.Steps.Select(Step),
                 overview = p.Overview == null ? null : new
                 {
                     purpose = p.Overview.Purpose, prerequisites = p.Overview.Prerequisites,
@@ -985,7 +986,27 @@ public static partial class ProcedureEndpoints
         }
         else if (start == "import")
         {
-            var ct = req.Content; if (ct?.Steps == null || ct.Steps.Length == 0) return Bad("The document had no steps.");
+            var ct = req.Content;
+            if (ct?.Doc is { } idoc)
+            {
+                // a document mapped by the structured reader (brief 9.4aq) arrives as the editor's document: the same checks as a save
+                if (idoc.Sections == null || idoc.Sections.Length == 0 || idoc.Sections.All(z => z?.Steps is not { Length: > 0 })) return Bad("The document had no steps.");
+                if (idoc.Sections.Length > MaxSections || idoc.Sections.Sum(z => z?.Steps?.Length ?? 0) > MaxSteps) return Bad("The document is too long to import.");
+                var (berr, bsecs, bsteps, bov) = Build(p, idoc, new Dictionary<string, DryFile>(), import: true);
+                if (berr != null) return Bad(berr);
+                p.Sections = bsecs; p.Steps = bsteps; p.Overview = bov;
+                p.OverviewNum = Clean(idoc.OverviewNum, 12) is { Length: > 0 } ion ? ion : "1";
+                p.Num = NumOf(idoc.Num) is { Length: > 0 } inm ? inm : "dec";
+                var ifid = Clean(req.File, 100);
+                if (ifid.Length > 0)
+                {
+                    if (await FilesAsync(db, c, new[] { ifid }) is not { Count: 1 }) return Bad("Upload the document again.");
+                    p.SourceFile = ifid;
+                }
+            }
+            else
+            {
+            if (ct?.Steps == null || ct.Steps.Length == 0) return Bad("The document had no steps.");
             if (ct.Steps.Length > MaxSteps || (ct.Sections?.Length ?? 0) > MaxSections) return Bad("The document is too long to import.");
             if (ct.Steps.Any(x => x == null) || (ct.Sections ?? Array.Empty<NewSection>()).Any(x => x == null)) return Bad("The document couldn't be read.");
             if (ct.Steps.Sum(x => (long)(x.Text?.Length ?? 0) + (x.Caution?.Length ?? 0)) > 4_000_000) return Bad("The document is too long to import.");
@@ -1031,6 +1052,7 @@ public static partial class ProcedureEndpoints
             {
                 if (await FilesAsync(db, c, new[] { fid }) is not { Count: 1 }) return Bad("Upload the document again.");
                 p.SourceFile = fid; // the signed PDF itself is added with the check gates; this is the Word document it was read from
+            }
             }
         }
 

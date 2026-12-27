@@ -150,6 +150,8 @@ public static partial class ProcedureEndpoints
         {
             var p = await ProcAsync(db, c, id); if (p == null) return Gone();
             var now = DateTime.UtcNow; string? log = null, logRef = "", logDetail = "";
+            // every acceptance and rejection on its own line in the audit trail (9.4ar), automatic ones included
+            var decided = new List<(string Act, ProcSugDoc G)>();
             var docChanged = false; List<ProcSectionDoc>? secs = null; List<ProcStepDoc>? steps = null; ProcOverviewDoc? ov = null;
             var skipped = 0; var dropCopy = false;
             if (!InReview(p)) return Conflict(p.Status == "awaiting_approval" ? "It has been sent for approval." : "It isn't in review.");
@@ -229,8 +231,10 @@ public static partial class ProcedureEndpoints
                 case "reject":
                 {
                     if (!CanResolve(c, p)) return No($"Only {p.Author?.Name ?? "its author"} can accept or reject suggestions.");
-                    // one (Id) or several at once (Ids: Accept all / Reject all, or everything on a step from one person)
-                    var many = req.Ids is { Length: > 0 };
+                    // one change at a time (9.4ar): no bulk accept or reject
+                    if (req.Ids is { Length: > 1 }) return Bad("Accept or reject one change at a time.");
+                    var many = false;
+                    if (req.Ids is { Length: 1 } one1 && string.IsNullOrEmpty(req.Id)) req = req with { Id = one1[0] };
                     var wanted = many ? req.Ids!.Select(x => Clean(x, 40)).Distinct().Take(MaxSugs).ToList() : new List<string> { Clean(req.Id, 40) };
                     var gs = wanted.Select(w => p.Sugs.FirstOrDefault(x => x.Id == w)).ToList();
                     if (!many)
@@ -241,7 +245,7 @@ public static partial class ProcedureEndpoints
                     var todo = gs.Where(g => g is { St: "open" }).Select(g => g!).ToList();
                     if (todo.Count == 0) return await Page();
                     if (act == "reject")
-                        foreach (var g in todo) { g.St = "rejected"; g.Why = Clean(req.Why, MaxReason); g.DoneAt = now; g.DoneBy = me; }
+                        foreach (var g in todo) { g.St = "rejected"; g.Why = Clean(req.Why, MaxReason); g.DoneAt = now; g.DoneBy = me; decided.Add(("reject", g)); }
                     else
                     {
                         var had = HadWith(todo); var cur = ToEd(p); var done = new List<ProcSugDoc>();
@@ -265,12 +269,12 @@ public static partial class ProcedureEndpoints
                             var (berr, ok) = Rebuild(d2, had);
                             if (!ok) { g.Prev = was; if (!many) return Bad(berr!); skipped++; continue; }
                             cur = ToEd(p);
-                            g.Applied = FieldJson(cur, g); g.St = "accepted"; g.DoneAt = now; g.DoneBy = me; done.Add(g);
+                            g.Applied = FieldJson(cur, g); g.St = "accepted"; g.DoneAt = now; g.DoneBy = me; done.Add(g); decided.Add(("accept", g));
                             // a deleted step takes its open suggestions with it
                             if (g.Type == "del")
-                                foreach (var x in p.Sugs.Where(x => x.St == "open" && x.Step == g.Step && x.Type != "add" && x.Id != g.Id)) { x.St = "rejected"; x.Why = "The step was deleted."; x.DoneAt = now; x.DoneBy = me; }
+                                foreach (var x in p.Sugs.Where(x => x.St == "open" && x.Step == g.Step && x.Type != "add" && x.Id != g.Id)) { x.St = "rejected"; x.Why = "The step was deleted."; x.DoneAt = now; x.DoneBy = me; decided.Add(("reject", x)); }
                             // clashing changes close quietly (shown under All with the reason)
-                            foreach (var x in p.Sugs.Where(x => x.St == "open" && Clashes(g, x))) { x.St = "rejected"; x.Why = $"Replaced by {g.By.Name}'s suggestion."; x.DoneAt = now; x.DoneBy = me; }
+                            foreach (var x in p.Sugs.Where(x => x.St == "open" && Clashes(g, x))) { x.St = "rejected"; x.Why = $"Replaced by {g.By.Name}'s suggestion."; x.DoneAt = now; x.DoneBy = me; decided.Add(("reject", x)); }
                         }
                         if (done.Count == 0) return Conflict("None of them could be applied: the steps they change have changed or gone.");
                         todo = done;
@@ -438,7 +442,10 @@ public static partial class ProcedureEndpoints
             if (docChanged) { p.Sections = secs!; p.Steps = steps!; p.Overview = ov; }
             if (dropCopy) await db.ProcReviewCopies.DeleteOneAsync(x => x.Id == ProcReviewCopy.Key(p.Id, c.Email));
             if (log != null) await LogAsync(db, c, p, "", log, logRef, cid, logDetail);
-            if (act is "finish" or "to_approval" or "accept" or "reject" or "reopen") await access.AuditAsync(http.User, ws, "proc." + act, $"{p.Id}: {p.Title}");
+            if (act is "accept" or "reject")
+                foreach (var (da, dg) in decided)
+                    await access.AuditAsync(http.User, ws, "proc." + da, $"{p.Id}: {p.Title} · {(dg.Ref is { Length: > 0 } rf ? rf : dg.Kind)} · {dg.Type}{(dg.Field is { Length: > 0 } fld ? " " + fld : "")} suggested by {dg.By?.Name}{(dg.Why is { Length: > 0 } dw ? " · " + dw : "")}");
+            else if (act is "finish" or "to_approval" or "reopen") await access.AuditAsync(http.User, ws, "proc." + act, $"{p.Id}: {p.Title}");
             return Results.Ok(ReviewJson(c, p, await CopiesAsync(db, p), skipped));
         }
         return Conflict("Others are working on it right now. Try again.");

@@ -245,17 +245,30 @@ public static partial class ProcedureEndpoints
                         var had = HadWith(todo); var cur = ToEd(p); var done = new List<ProcSugDoc>();
                         foreach (var g in todo)
                         {
+                            if (g.St != "open") continue; // replaced by one accepted just before it
                             var track = g.Type is "text" or "add" or "del" or "move" or "patch" && (g.Type != "add" || g.Value.Length > 0);
+                            var notes = track && g.Type == "patch" && g.Field == "notes" && g.Kind is "step" or "";
+                            // the value it was suggested against: if that has changed since, it isn't applied (agreed rule 4)
+                            var was = g.Prev;
+                            if (track && g.Type is "text" or "patch" or "move" && !notes && was.Length > 0 && FieldJson(cur, g) != was)
+                            {
+                                var what = g.Kind == "ov" ? "The overview" : g.Kind == "sec" ? "This section" : "This step";
+                                if (!many) return Conflict($"{what} has changed since {g.By.Name} suggested this. Reject it, or make the change yourself.");
+                                skipped++; continue;
+                            }
                             if (g.Type is "add" or "del" or "move" or "text" or "patch") g.Prev = FieldJson(cur, g);
-                            var (d2, err) = track ? ApplyTrack(cur, g) : ApplySug(cur, g);
+                            var (d2, err) = notes ? SetField(cur, "step", g.Step, "notes", MergeNotes(g.Step, was, g.Value, g.Prev)) : track ? ApplyTrack(cur, g) : ApplySug(cur, g);
+                            if (d2 == null) g.Prev = was;
                             if (d2 == null) { if (!many) return Conflict(err!); skipped++; continue; }
                             var (berr, ok) = Rebuild(d2, had);
-                            if (!ok) { if (!many) return Bad(berr!); skipped++; continue; }
+                            if (!ok) { g.Prev = was; if (!many) return Bad(berr!); skipped++; continue; }
                             cur = ToEd(p);
                             g.Applied = FieldJson(cur, g); g.St = "accepted"; g.DoneAt = now; g.DoneBy = me; done.Add(g);
                             // a deleted step takes its open suggestions with it
                             if (g.Type == "del")
                                 foreach (var x in p.Sugs.Where(x => x.St == "open" && x.Step == g.Step && x.Type != "add" && x.Id != g.Id)) { x.St = "rejected"; x.Why = "The step was deleted."; x.DoneAt = now; x.DoneBy = me; }
+                            // clashing changes close quietly (shown under All with the reason)
+                            foreach (var x in p.Sugs.Where(x => x.St == "open" && Clashes(g, x))) { x.St = "rejected"; x.Why = $"Replaced by {g.By.Name}'s suggestion."; x.DoneAt = now; x.DoneBy = me; }
                         }
                         if (done.Count == 0) return Conflict("None of them could be applied: the steps they change have changed or gone.");
                         todo = done;

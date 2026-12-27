@@ -15,7 +15,8 @@ namespace Jetty3.Api.Endpoints;
 public static partial class ProcedureEndpoints
 {
     public record CopyBody(long? Seq, EdDocB? Doc);
-    public record TrackItemB(string? Kind, string? On, string? Field, JsonElement? Value, string? Label, string? After, string? Sec);
+    /// <summary>Prev: for new wording, the wording the reviewer started from (so a change made meanwhile is caught)</summary>
+    public record TrackItemB(string? Kind, string? On, string? Field, JsonElement? Value, string? Label, string? After, string? Sec, JsonElement? Prev = null);
 
     private static readonly JsonSerializerOptions Js = new(JsonSerializerDefaults.Web);
     private static readonly string[] StepFields = { "text", "info", "notes", "reading", "holdPoint", "photo", "comment", "roles", "starts", "pics", "files", "links", "table" };
@@ -205,6 +206,51 @@ public static partial class ProcedureEndpoints
         return (null, "That isn't a change that can be made.");
     }
 
+    /// <summary>the field a change is about, for clashes: "+…" are additions, which never clash</summary>
+    private static string ClashKey(ProcSugDoc g) => g.Type switch
+    {
+        "text" => "text", "patch" => g.Field, "limit" => "reading", "hp" => "holdPoint", "roles" => "roles", "move" => "move", "del" => "del",
+        "note" => "+note", "pic" => "+pic", _ => "+" + g.Type,
+    };
+    private static List<EdNoteB> NotesOf(string stepId, string json)
+    {
+        EdNoteB[] a; try { a = JsonSerializer.Deserialize<EdNoteB[]>(json, Js) ?? Array.Empty<EdNoteB>(); } catch (JsonException) { a = Array.Empty<EdNoteB>(); }
+        // notes saved before they had ids get the editor's fallback id, the same on every copy
+        // (a span of none, 0 or 1 all mean the note covers its own step: the same note)
+        return a.Select((n, i) => n with { Id = string.IsNullOrEmpty(n.Id) ? $"{stepId}.n{i}" : n.Id, RvDel = null, Span = n.Span is > 1 ? n.Span : 0 }).ToList();
+    }
+    /// <summary>the notes a notes change edits or deletes (by id); additions aren't counted</summary>
+    private static HashSet<string> NotesTouched(ProcSugDoc g)
+    {
+        var b = NotesOf(g.Step, g.Prev); var m = NotesOf(g.Step, g.Value);
+        return b.Where(n => m.FirstOrDefault(z => z.Id == n.Id) is not { } z || (z.K, z.T, z.Span) != (n.K, n.T, n.Span)).Select(n => n.Id!).ToHashSet();
+    }
+    /// <summary>a notes change applied note by note on the notes as they are now: its deletions, edits and additions</summary>
+    private static string MergeNotes(string stepId, string baseJ, string mineJ, string curJ)
+    {
+        var b = NotesOf(stepId, baseJ); var m = NotesOf(stepId, mineJ); var c = NotesOf(stepId, curJ);
+        foreach (var n in b) if (!m.Any(z => z.Id == n.Id)) c.RemoveAll(z => z.Id == n.Id);
+        foreach (var n in m)
+        {
+            var o = b.FirstOrDefault(z => z.Id == n.Id); var k = c.FindIndex(z => z.Id == n.Id);
+            if (o == null) { if (k < 0) c.Add(n); }
+            else if ((o.K, o.T, o.Span) != (n.K, n.T, n.Span) && k >= 0) c[k] = n;
+        }
+        return JsonSerializer.Serialize(c, Js);
+    }
+    /// <summary>Two reviewers' changes clash when they change the same field of the same step (9.4al, agreed rule): deleting
+    /// the step clashes with any change to it, added notes and pictures never clash, and two notes changes clash only when
+    /// they edit or delete the same note.</summary>
+    private static bool Clashes(ProcSugDoc a, ProcSugDoc b)
+    {
+        if (a.Id == b.Id || a.Step != b.Step || (a.Kind.Length > 0 ? a.Kind : "step") != (b.Kind.Length > 0 ? b.Kind : "step") || a.Type == "add" || b.Type == "add") return false;
+        var ka = ClashKey(a); var kb = ClashKey(b);
+        if (ka == "del" || kb == "del") return true;
+        if (ka.StartsWith('+') || kb.StartsWith('+')) return false;
+        if (ka == "notes" && kb == "notes") return NotesTouched(a).Overlaps(NotesTouched(b));
+        return ka == kb;
+    }
+
     /// <summary>undoing an accepted suggestion: back to what was there before, if nothing has changed it since</summary>
     private static (EdDocB? Doc, string? Err) UndoTrack(EdDocB d, ProcSugDoc g)
     {
@@ -282,7 +328,12 @@ public static partial class ProcedureEndpoints
             }
             if (refOf.TryGetValue(on, out var rf)) g.Ref = rf;
             if (g.Type is not "add") g.Prev = FieldJson(d0, g);
-            if (g.Type == "text") g.From = JsonSerializer.Deserialize<string>(g.Prev, Js) ?? "";
+            if (g.Type == "text")
+            {
+                g.From = JsonSerializer.Deserialize<string>(g.Prev, Js) ?? "";
+                // written against older wording (the step was changed while they reviewed): kept, but it can't be accepted as is
+                if (it.Prev is { ValueKind: JsonValueKind.String } pv && pv.GetString() is { } was && was != g.From) { g.From = was; g.Prev = JsonSerializer.Serialize(was, Js); }
+            }
             // it must apply on its own, and leave a valid procedure
             var (d1, err) = g.Type == "add" && g.After.Length > 0 && !refOf.ContainsKey(g.After) ? ApplyTrack(d0, AfterCleared(g)) : ApplyTrack(d0, g);
             if (d1 == null) return (null, $"{What()}: {err}");

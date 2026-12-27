@@ -195,6 +195,8 @@ public class Procedure
     /// <summary>reviewers' suggested changes; nothing changes the document until the author accepts one</summary>
     [BsonElement("sugs")] public List<ProcSugDoc> Sugs { get; set; } = new();
     [BsonElement("threads")] public List<ProcThreadDoc> Threads { get; set; } = new();
+    /// <summary>👍 Agree: a reviewer backs another reviewer's change (brief 9.4al)</summary>
+    [BsonElement("agrees")] public List<ProcAgreeDoc> Agrees { get; set; } = new();
 
     // ---- approve ----
     /// <summary>when the approvers should have approved (set when it is sent for approval)</summary>
@@ -475,6 +477,17 @@ public class ProcThreadDoc
     [BsonElement("st")] public string St { get; set; } = "open";
     [BsonElement("doneBy"), BsonIgnoreIfNull] public ProcPersonDoc? DoneBy { get; set; }
     [BsonElement("doneAt"), BsonIgnoreIfNull] public DateTime? DoneAt { get; set; }
+}
+
+/// <summary>One reviewer agreeing with another's change: a suggestion (Sug), or while its reviewer is still working, the
+/// change in their copy (Of: their email, Key: the change's key). When they finish, Sug is filled in.</summary>
+public class ProcAgreeDoc
+{
+    [BsonElement("sug"), BsonIgnoreIfDefault] public string Sug { get; set; } = "";
+    [BsonElement("of"), BsonIgnoreIfDefault] public string Of { get; set; } = "";
+    [BsonElement("key"), BsonIgnoreIfDefault] public string Key { get; set; } = "";
+    [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
+    [BsonElement("at")] public DateTime At { get; set; }
 }
 
 public class ProcReplyDoc

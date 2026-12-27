@@ -311,6 +311,7 @@ public static partial class ProcedureEndpoints
             .Set(x => x.Status, "in_review").Set(x => x.StatusAt, now).Set(x => x.Reviewer, rv[0]).Set(x => x.SendCid, cid)
             .Set(x => x.Reviewers, rv).Set(x => x.Approvers, ap).Set(x => x.ReviewDays, rd).Set(x => x.ApproveDays, ad).Set(x => x.ReviewNote, Clean(req.Note, 2000))
             .Set(x => x.ReviewDue, AddWorkDays(now, rd)).Set(x => x.RevDone, new List<string>()).Set(x => x.OpenItems, 0)
+            .Set(x => x.Agrees, p.Agrees.Where(a => a.Sug.Length > 0).ToList()) // agreements on last round's unfinished changes go
             .Set(x => x.Version, p.Version + 1));
         if (res.MatchedCount == 0) return Conflict("The draft changed since you previewed it. Preview it again, then send it.");
         await LogAsync(db, c, p, "", "send", cid: cid, detail: string.Join(", ", rv.Select(r => r.Name)));

@@ -15,10 +15,12 @@ namespace Jetty3.Api.Endpoints;
 public static partial class ProcedureEndpoints
 {
     public record ReviewBody(string? Act, string? Cid, string? Id, string? Step, string? Type, string? Text, string? Why,
-        double? Min, double? Max, bool? Hp, string[]? Roles, string? Other, EdNoteB? Note, EdPicB? Pic, string? Kind = null, string[]? Ids = null, TrackItemB[]? Items = null);
+        double? Min, double? Max, bool? Hp, string[]? Roles, string? Other, EdNoteB? Note, EdPicB? Pic, string? Kind = null, string[]? Ids = null, TrackItemB[]? Items = null, bool? On = null);
 
     private static readonly string[] SugTypes = { "text", "limit", "hp", "roles", "add", "del", "note", "pic" };
-    private const int MaxSugs = 600, MaxThreads = 600, MaxReplies = 100;
+    private const int MaxSugs = 600, MaxThreads = 600, MaxReplies = 100, MaxAgrees = 3000;
+    /// <summary>the key the editor gives this change (what an Agree on it before its reviewer finished points at)</summary>
+    private static string SugKey(ProcSugDoc g) => g.Type switch { "add" => $"{g.NewId}:add", "del" or "move" or "text" => $"{g.Step}:{g.Type}", _ => $"{g.Step}:{g.Field}" };
 
     private static bool InReview(Procedure p) => p.Status is "in_review" or "resolving";
     private static bool IsReviewer(Ctx c, Procedure p) => p.Reviewers.Any(r => Same(r.Email, c.Email));
@@ -80,6 +82,7 @@ public static partial class ProcedureEndpoints
         },
         doc = DocJson(p),
         sugs = p.Sugs.Where(x => x.St != "withdrawn").Select(SugJson),
+        agrees = p.Agrees.Select(a => new { sug = a.Sug.Length > 0 ? a.Sug : null, of = a.Of.Length > 0 ? a.Of : null, key = a.Key.Length > 0 ? a.Key : null, by = Person(a.By), at = Utc(a.At) }),
         threads = p.Threads.Select(t => new
         {
             id = t.Id, step = t.Step.Length > 0 ? t.Step : null, kind = t.Kind.Length > 0 ? t.Kind : t.Step.Length > 0 ? "step" : null, @ref = t.Ref, by = Person(t.By), at = Utc(t.At), text = t.Text, st = t.St,
@@ -324,6 +327,42 @@ public static partial class ProcedureEndpoints
                     }
                     break;
                 }
+                case "agree":
+                {
+                    // 👍 on other reviewers' changes (a card's open changes at once); On=false takes it back
+                    if (!IsReviewer(c, p) || !CanComment(c, p)) return No("Only its reviewers can agree with a change.");
+                    var on = req.On != false; var n = 0;
+                    var wanted = (req.Ids ?? Array.Empty<string>()).Select(x => Clean(x, 200)).Where(x => x.Length > 0).Distinct().Take(100).ToList();
+                    if (wanted.Count == 0) return Bad("Say which change.");
+                    foreach (var w in wanted)
+                    {
+                        string sug = "", of = "", key = "";
+                        if (p.Sugs.FirstOrDefault(x => x.Id == w) is { } g)
+                        {
+                            if (Same(g.By.Email, c.Email)) return Bad("That's your own change.");
+                            if (on && g.St != "open") return Conflict("It has already been answered.");
+                            sug = g.Id;
+                        }
+                        else
+                        {
+                            var bar = w.IndexOf('|'); if (bar <= 0) return Gone("That change isn't here any more.");
+                            of = w[..bar].Trim().ToLowerInvariant(); key = w[(bar + 1)..];
+                            if (Same(of, c.Email)) return Bad("That's your own change.");
+                            if (key.Length is 0 or > 80 || !p.Reviewers.Any(r => Same(r.Email, of))) return Gone("That change isn't here any more.");
+                            // the reviewer finished meanwhile: their change is a suggestion now
+                            if (RevDoneBy(p, of)) { var g2 = p.Sugs.FirstOrDefault(x => Same(x.By.Email, of) && x.St != "withdrawn" && SugKey(x) == key); if (g2 == null) return Gone("That change isn't here any more."); if (on && g2.St != "open") return Conflict("It has already been answered."); sug = g2.Id; of = ""; key = ""; }
+                        }
+                        bool Mine(ProcAgreeDoc a) => Same(a.By.Email, c.Email) && (sug.Length > 0 ? a.Sug == sug : a.Sug.Length == 0 && Same(a.Of, of) && a.Key == key);
+                        if (on && !p.Agrees.Any(Mine))
+                        {
+                            if (p.Agrees.Count >= MaxAgrees) return Bad("There are too many agreements on this procedure.");
+                            p.Agrees.Add(new ProcAgreeDoc { Sug = sug, Of = of, Key = key, By = me, At = now }); n++;
+                        }
+                        else if (!on) n += p.Agrees.RemoveAll(Mine);
+                    }
+                    if (n == 0) return await Page();
+                    break;
+                }
                 case "finish":
                 {
                     if (!IsReviewer(c, p)) return No("Only its reviewers can finish a review.");
@@ -336,9 +375,13 @@ public static partial class ProcedureEndpoints
                         var (made, err) = await SugsFromItems(db, c, p, items, now); if (made == null) return Bad(err!);
                         foreach (var g in made)
                             if (g.Sec.Length == 0) g.Sec = g.Kind == "sec" ? g.Step : g.Kind == "step" && refOf.TryGetValue(g.Step, out var at) ? secIdOf.GetValueOrDefault(at.Section, "") : "";
-                        p.Sugs.AddRange(made); logDetail = $"{made.Count} suggestion{(made.Count == 1 ? "" : "s")}";
+                        p.Sugs.AddRange(made);
+                        // agreements with these changes now point at the suggestions
+                        foreach (var g in made) foreach (var a in p.Agrees.Where(a => a.Sug.Length == 0 && Same(a.Of, c.Email) && a.Key == SugKey(g))) { a.Sug = g.Id; a.Of = ""; a.Key = ""; }
+                        logDetail = $"{made.Count} suggestion{(made.Count == 1 ? "" : "s")}";
                     }
                     p.RevDone.Add(c.Email); log = "finish_review"; dropCopy = true;
+                    p.Agrees.RemoveAll(a => a.Sug.Length == 0 && Same(a.Of, c.Email)); // changes they undid before finishing
                     break;
                 }
                 case "to_approval":
@@ -365,7 +408,7 @@ public static partial class ProcedureEndpoints
             var filter = F.Eq(x => x.Id, p.Id) & F.In(x => x.Status, new[] { "in_review", "resolving" }) & (ver == 0 ? F.Or(F.Eq("version", 0), F.Exists("version", false)) : F.Eq(x => x.Version, ver));
             var up = Builders<Procedure>.Update.Set(x => x.Sugs, p.Sugs).Set(x => x.Threads, p.Threads).Set(x => x.RevDone, p.RevDone)
                 .Set(x => x.Status, p.Status).Set(x => x.StatusAt, p.StatusAt).Set(x => x.Reviewer, p.Reviewer).Set(x => x.Approver, p.Approver)
-                .Set(x => x.OpenItems, OpenOf(p)).Set(x => x.Version, ver + 1).Set(x => x.Approvals, p.Approvals).Set(x => x.ApproveDue, p.ApproveDue);
+                .Set(x => x.OpenItems, OpenOf(p)).Set(x => x.Version, ver + 1).Set(x => x.Approvals, p.Approvals).Set(x => x.ApproveDue, p.ApproveDue).Set(x => x.Agrees, p.Agrees);
             if (docChanged) up = up.Set(x => x.Sections, secs).Set(x => x.Steps, steps).Set(x => x.Overview, ov).Set(x => x.EditedAt, now);
             var res = await db.Procedures.UpdateOneAsync(filter, up);
             if (res.MatchedCount == 0) continue; // someone else acted at the same moment: read again and retry

@@ -691,3 +691,32 @@ public class ProcPersonTag
     [BsonElement("updatedBy")] public string UpdatedBy { get; set; } = "";
     public static string Key(string ws, string email) => $"{ws}:{email.ToLowerInvariant()}";
 }
+
+/// <summary>A remembered import layout (brief 9.4aq d): how a document laid out this way was read, per workspace.
+/// Id = workspace + ":" + fingerprint. Labels only, never values from a document.</summary>
+public class ProcLayout
+{
+    public static string Key(string ws, string fp) => $"{ws}:{fp}";
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("ws")] public string Ws { get; set; } = "";
+    [BsonElement("fp")] public string Fp { get; set; } = "";
+    /// <summary>the step table's header row and its columns (-1 = none)</summary>
+    [BsonElement("step"), BsonIgnoreIfNull] public ProcLayoutStep? Step { get; set; }
+    /// <summary>field (title, code, rev, approvedOn) → the front-page label that holds it</summary>
+    [BsonElement("fields")] public Dictionary<string, string> Fields { get; set; } = new();
+    /// <summary>how the sections are numbered: alpha (A, A.01) or dec (4.1, 4.1.1)</summary>
+    [BsonElement("num"), BsonIgnoreIfDefault] public string Num { get; set; } = "";
+    [BsonElement("uses")] public int Uses { get; set; }
+    [BsonElement("by")] public string By { get; set; } = "";
+    [BsonElement("at")] public DateTime At { get; set; }
+}
+
+public class ProcLayoutStep
+{
+    [BsonElement("hdr")] public List<string> Hdr { get; set; } = new();
+    [BsonElement("sn")] public int Sn { get; set; } = -1;
+    [BsonElement("act")] public int Act { get; set; } = -1;
+    [BsonElement("info")] public int Info { get; set; } = -1;
+    [BsonElement("party")] public int Party { get; set; } = -1;
+    [BsonElement("sign")] public int Sign { get; set; } = -1;
+}

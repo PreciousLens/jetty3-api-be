@@ -39,6 +39,7 @@ public sealed class MongoStore
     public IMongoCollection<ProcSavedStep> ProcSavedSteps => _db.GetCollection<ProcSavedStep>("procSavedSteps");
     public IMongoCollection<ProcCheckRules> ProcCheckRules => _db.GetCollection<ProcCheckRules>("procCheckRules");
     public IMongoCollection<ProcTechRun> ProcTechRuns => _db.GetCollection<ProcTechRun>("procTechRuns");
+    public IMongoCollection<ProcLayout> ProcLayouts => _db.GetCollection<ProcLayout>("procLayouts");
     private IMongoCollection<SeqCounter> Counters => _db.GetCollection<SeqCounter>("counters");
 
     public async Task PingAsync(CancellationToken ct = default) =>

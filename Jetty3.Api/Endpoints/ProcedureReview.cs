@@ -81,6 +81,11 @@ public static partial class ProcedureEndpoints
             approveDue = p.ApproveDue == null ? null : Utc(p.ApproveDue), approvedOn = p.ApprovedOn.Length > 0 ? p.ApprovedOn : null,
         },
         doc = DocJson(p),
+        // what reviewers saw, the same with the accepted changes applied, and the owner's recorded edits (9.4ay): for the owner
+        // resolving (their own edits) and approvers (what changed in review)
+        seen = c.Docs && p.Status is "resolving" or "awaiting_approval" && p.Seen.Length > 0 ? JsonOf(p.Seen) : null,
+        @base = c.Docs && p.Status is "resolving" or "awaiting_approval" && p.Shadow.Length > 0 ? JsonOf(p.Shadow) : null,
+        ownerEdits = c.Docs && p.Status is "resolving" or "awaiting_approval" ? p.OwnerEdits.Select(e => new { kind = e.Kind, on = e.On, @ref = e.Ref, field = e.Field, by = Person(e.By), at = Utc(e.At) }) : null,
         sugs = p.Sugs.Where(x => x.St != "withdrawn").Select(SugJson),
         agrees = p.Agrees.Select(a => new { sug = a.Sug.Length > 0 ? a.Sug : null, of = a.Of.Length > 0 ? a.Of : null, key = a.Key.Length > 0 ? a.Key : null, by = Person(a.By), at = Utc(a.At) }),
         threads = p.Threads.Select(t => new
@@ -270,6 +275,7 @@ public static partial class ProcedureEndpoints
                             if (!ok) { g.Prev = was; if (!many) return Bad(berr!); skipped++; continue; }
                             cur = ToEd(p);
                             g.Applied = FieldJson(cur, g); g.St = "accepted"; g.DoneAt = now; g.DoneBy = me; done.Add(g); decided.Add(("accept", g));
+                            ShadowAccept(p, g, notes, track, was); // what the owner's own edits are measured against (9.4ay)
                             // a deleted step takes its open suggestions with it
                             if (g.Type == "del")
                                 foreach (var x in p.Sugs.Where(x => x.St == "open" && x.Step == g.Step && x.Type != "add" && x.Id != g.Id)) { x.St = "rejected"; x.Why = "The step was deleted."; x.DoneAt = now; x.DoneBy = me; decided.Add(("reject", x)); }
@@ -301,6 +307,7 @@ public static partial class ProcedureEndpoints
                         if (g.Type is not ("text" or "add" or "del" or "move" or "patch") || g.Applied.Length == 0) return Conflict("This one can't be undone here. Change it in a new revision.");
                         var (d2, err) = UndoTrack(ToEd(p), g); if (d2 == null) return Conflict(err!);
                         var (berr, ok) = Rebuild(d2, HadWith(new[] { g })); if (!ok) return Bad(berr!);
+                        ShadowUndo(p, g);
                         g.Applied = "";
                     }
                     g.St = "open"; g.Why = ""; g.DoneAt = null; g.DoneBy = null; log = "reopen"; logRef = g.Ref; logDetail = g.Type;
@@ -435,7 +442,7 @@ public static partial class ProcedureEndpoints
             var up = Builders<Procedure>.Update.Set(x => x.Sugs, p.Sugs).Set(x => x.Threads, p.Threads).Set(x => x.RevDone, p.RevDone)
                 .Set(x => x.Status, p.Status).Set(x => x.StatusAt, p.StatusAt).Set(x => x.Reviewer, p.Reviewer).Set(x => x.Approver, p.Approver)
                 .Set(x => x.OpenItems, OpenOf(p)).Set(x => x.Version, ver + 1).Set(x => x.Approvals, p.Approvals).Set(x => x.ApproveDue, p.ApproveDue).Set(x => x.Agrees, p.Agrees).Set(x => x.Approvers, p.Approvers);
-            if (docChanged) up = up.Set(x => x.Sections, secs).Set(x => x.Steps, steps).Set(x => x.Overview, ov).Set(x => x.EditedAt, now);
+            if (docChanged) up = up.Set(x => x.Sections, secs).Set(x => x.Steps, steps).Set(x => x.Overview, ov).Set(x => x.EditedAt, now).Set(x => x.Shadow, p.Shadow);
             var res = await db.Procedures.UpdateOneAsync(filter, up);
             if (res.MatchedCount == 0) continue; // someone else acted at the same moment: read again and retry
             p.Version = ver + 1; p.OpenItems = OpenOf(p);

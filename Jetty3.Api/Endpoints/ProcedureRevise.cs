@@ -14,7 +14,7 @@ namespace Jetty3.Api.Endpoints;
 /// makes it Rev 1 (or the number after the newest approved one with the same document number).</summary>
 public static partial class ProcedureEndpoints
 {
-    public record ReviseBody(string? Cid);
+    public record ReviseBody(string? Cid, bool? Minor = null);
 
     private static readonly Regex RevDecRe = new(@"^(\d+)\.\d+$"), RevNumRe = new(@"^(.*?)(\d+)$"), RevLetRe = new(@"^(.*?)([A-Za-z])$");
 
@@ -74,7 +74,7 @@ public static partial class ProcedureEndpoints
         var p = new Procedure
         {
             WorkspaceId = ws, Code = src.Code, Title = src.Title, Type = src.Type, Phase = src.Phase, Rev = NextRev(src.Rev), Status = "draft", StatusAt = now, EditedAt = now,
-            Owner = src.Owner ?? me, Author = me, Route = "draft", Start = "revision", CopiedFrom = src.Id, RevOf = src.Id, CreatedBy = c.Email, Cid = cid,
+            Owner = src.Owner ?? me, Author = me, Route = "draft", Start = "revision", CopiedFrom = src.Id, RevOf = src.Id, CreatedBy = c.Email, Cid = cid, Minor = req.Minor == true,
             Reviewers = src.Reviewers.Where(r => !Same(r.Email, c.Email)).ToList(), Approvers = src.Approvers.Where(r => !Same(r.Email, c.Email)).ToList(),
             ReviewDays = src.ReviewDays, ApproveDays = src.ApproveDays, OverviewNum = src.OverviewNum, Num = src.Num,
             Overview = src.Overview == null ? null : Copy(src.Overview),
@@ -94,7 +94,7 @@ public static partial class ProcedureEndpoints
         {
             return Conflict("Someone started a revision at the same moment. Try again.");
         }
-        await LogAsync(db, c, p, "", "revise", detail: $"Rev {src.Rev} → Rev {p.Rev}" + (updated > 0 ? $"; {updated} saved step{(updated == 1 ? "" : "s")} brought up to date" : ""));
+        await LogAsync(db, c, p, "", "revise", detail: $"Rev {src.Rev} → Rev {p.Rev}" + (p.Minor ? " (minor)" : "") + (updated > 0 ? $"; {updated} saved step{(updated == 1 ? "" : "s")} brought up to date" : ""));
         await access.AuditAsync(http.User, ws, "proc.revise", $"{p.Id}: {p.Title} (from {src.Id})");
         return Results.Ok(new { id = p.Id, rev = p.Rev, existing = false });
     }

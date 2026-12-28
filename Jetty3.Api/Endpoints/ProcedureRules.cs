@@ -16,7 +16,7 @@ public static partial class ProcedureEndpoints
     public record LabelB(string? K, string? Name, string? Means);
     public record TypeDefB(string? Type, int? Checkers, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays);
     public record RulesBody(Dictionary<string, bool>? On, Dictionary<string, string>? Level, string[]? Verbs, string[]? Vague, int? MaxWords,
-        string? Num = null, LabelB[]? Labels = null, TypeDefB[]? Types = null, bool? Tech = null);
+        string? Num = null, LabelB[]? Labels = null, TypeDefB[]? Types = null, bool? Tech = null, int? MinorApprovers = null);
 
     private static readonly string[] RuleKeys = { "headings", "steady", "verb", "oneAction", "vague", "short", "warnAction", "values", "valves", "warnHold" };
     private static readonly string[] RuleLevels = { "important", "recommended", "advice" };
@@ -27,6 +27,9 @@ public static partial class ProcedureEndpoints
 
     /// <summary>how many people must check an approved import of this type, besides the importer (0 to 2): the company's
     /// setting for the type, 1 when it has none</summary>
+    /// <summary>how many approvers a minor revision needs: the company's setting, 1 to 3, 1 when it has none (never 0: approval can't be turned off)</summary>
+    internal static int MinorApproversOf(ProcCheckRules? r) => r is { MinorApprovers: > 0 } ? Math.Clamp(r.MinorApprovers, 1, 3) : 1;
+
     private static int CheckersFor(ProcCheckRules? r, string type) => r?.Types.FirstOrDefault(t => t.Type == type) is { } t ? Math.Clamp(t.Checkers, 0, 2) : 1;
 
     private static void MapRules(RouteGroupBuilder g)
@@ -87,6 +90,7 @@ public static partial class ProcedureEndpoints
                 Labels = labels, Types = types, Log = old.Log,
                 // the switch is kept as it was when an older page doesn't send it; it can only be switched on where the server has the key
                 Tech = req.Tech == null ? old.Tech : req.Tech.Value && (tech.Available || old.Tech),
+                MinorApprovers = req.MinorApprovers == null ? old.MinorApprovers : Math.Clamp(req.MinorApprovers.Value, 1, 3),
             };
             var what = RulesDiff(old, nu);
             if (what.Count == 0) return Results.Ok(RulesJson(c, old, tech));
@@ -104,6 +108,7 @@ public static partial class ProcedureEndpoints
         typeNames = TypeNames, canEdit = c.Can("own"),
         // tech: the review runs; techAvail: the server has the AI service's key; techSet: the company's switch
         tech = TechOn(tech, r), techAvail = tech.Available, techSet = r?.Tech == true,
+        minorApprovers = MinorApproversOf(r),
         log = (r?.Log ?? new()).AsEnumerable().Reverse().Take(20).Select(x => new { by = new { name = x.Name, email = x.Email }, at = Utc(x.At), what = x.What }),
     };
 
@@ -151,6 +156,7 @@ public static partial class ProcedureEndpoints
         string L(List<ProcLabelDoc> ls) => ls.Count == 0 ? "Warning, Caution, Note" : string.Join(", ", ls.Select(l => l.Name + (l.Means.Length > 0 ? $" ({l.Means})" : "")));
         if (L(a.Labels) != L(b.Labels)) w.Add($"warning labels {L(b.Labels)}");
         if (a.Tech != b.Tech) w.Add($"technical review (AI) {(b.Tech ? "on" : "off")}");
+        if (MinorApproversOf(a) != MinorApproversOf(b)) w.Add($"minor revisions need {MinorApproversOf(b)} approver{(MinorApproversOf(b) == 1 ? "" : "s")}");
         string T(ProcTypeDefDoc t) => $"{t.Checkers} checker{(t.Checkers == 1 ? "" : "s")}; reviewers {string.Join(", ", t.Reviewers.Select(x => x.Name))}; approvers {string.Join(", ", t.Approvers.Select(x => x.Name))}; {t.ReviewDays} and {t.ApproveDays} days";
         foreach (var name in TypeNames)
         {

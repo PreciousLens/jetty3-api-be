@@ -32,7 +32,7 @@ public static partial class ProcedureEndpoints
     public record EdDocB(string? OverviewNum, EdOverviewB? Overview, EdSectionB[]? Sections, string? Num = null, EdAppB[]? Apps = null);
     public record SaveBody(int? Version, string? Title, EdDocB? Doc);
     public record DismissBody(string[]? Keys);
-    public record SendBody(string? Cid, int? Version, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? Note);
+    public record SendBody(string? Cid, int? Version, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? Note, bool? Minor = null);
 
     /// <summary>danger is the fourth label type of the ANSI Z535 / ISO 3864 preset (company rules)</summary>
     private static readonly string[] NoteKinds = { "danger", "warning", "caution", "note" };
@@ -132,6 +132,8 @@ public static partial class ProcedureEndpoints
                 reviewDays = p.ReviewDays, approveDays = p.ApproveDays, version = p.Version, editedAt = p.EditedAt == null ? null : Utc(p.EditedAt),
                 sourceFile = src == null ? null : FileJson(src),
                 revOf = p.RevOf.Length > 0 ? new { id = p.RevOf, rev = prevRev } : null,
+                // a minor revision goes straight to approval with at least this many approvers (brief 9.4av 5)
+                minor = p.RevOf.Length > 0 && p.Minor, minorApprovers = MinorApproversOf(rules),
             },
             gates = p.Route == "approved" ? GatesJson(c, p, CheckersFor(rules, p.Type)) : null,
             house = HouseJson(rules),
@@ -210,8 +212,10 @@ public static partial class ProcedureEndpoints
     {
         var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
         var p = await ProcAsync(db, c, id); if (p == null) return Gone();
-        if (p.Status != "draft") return Conflict("It has been sent on for review, so it can't be changed here any more.");
-        if (!CanEdit(c, p)) return No($"Only {p.Author?.Name ?? "its author"} can change this draft.");
+        // the owner resolving edits in the full editor too (9.4ay gap 1); each edit is recorded, and approvers see them
+        var resolving = p.Status == "resolving";
+        if (p.Status != "draft" && !resolving) return Conflict("It has been sent on for review, so it can't be changed here any more.");
+        if (resolving ? !CanResolve(c, p) : !CanEdit(c, p)) return No($"Only {p.Author?.Name ?? "its author"} can change this draft.");
         if (req.Version is not { } ver || req.Doc?.Sections == null) return Bad("The draft couldn't be read.");
         if (ver != p.Version) return Conflict("Someone else saved this draft while you were editing. Reload to see their changes.");
         var d = req.Doc;
@@ -235,10 +239,23 @@ public static partial class ProcedureEndpoints
         var on = Clean(d.OverviewNum, 12); if (on.Length == 0) on = p.OverviewNum;
         var num = d.Num == null ? p.Num : NumOf(d.Num);
         var now = DateTime.UtcNow;
-        var res = await db.Procedures.UpdateOneAsync(SameDraft(p.Id, ver), Builders<Procedure>.Update
+        var up = Builders<Procedure>.Update
             .Set(x => x.Title, title).Set(x => x.OverviewNum, on).Set(x => x.Num, num).Set(x => x.Overview, ov).Set(x => x.Sections, secs).Set(x => x.Steps, steps)
-            .Set(x => x.EditedAt, now).Set(x => x.Version, ver + 1));
-        if (res.MatchedCount == 0) return Conflict("Someone else saved this draft while you were editing. Reload to see their changes.");
+            .Set(x => x.EditedAt, now).Set(x => x.Version, ver + 1);
+        var filter = SameDraft(p.Id, ver);
+        if (resolving)
+        {
+            var before = ToEd(p);
+            var after = new Procedure { Id = p.Id, OverviewNum = on, Num = num, Sections = secs, Steps = steps, Overview = ov };
+            var edits = EditsBetween(before, ToEd(after), after, new ProcPersonDoc { Name = c.Name, Email = c.Email }, now);
+            if (title != p.Title) edits.Add(new ProcOwnerEditDoc { Kind = "ov", On = "title", Field = "title", By = new ProcPersonDoc { Name = c.Name, Email = c.Email }, At = now });
+            up = up.Set(x => x.OwnerEdits, p.OwnerEdits.Concat(edits).TakeLast(2000).ToList()).Set(x => x.OpenItems, OpenOf(p));
+            var F = Builders<Procedure>.Filter;
+            filter = F.Eq(x => x.Id, p.Id) & F.Eq(x => x.Status, "resolving") & (ver == 0 ? F.Or(F.Eq("version", 0), F.Exists("version", false)) : F.Eq(x => x.Version, ver));
+            if (edits.Count > 0) await LogAsync(db, c, p, "", "owner_edit", edits.Count == 1 ? edits[0].Ref : "", detail: string.Join(", ", edits.Select(e => (e.Ref.Length > 0 ? e.Ref + " " : "") + e.Field).Distinct().Take(20)));
+        }
+        var res = await db.Procedures.UpdateOneAsync(filter, up);
+        if (res.MatchedCount == 0) return Conflict(resolving ? "The procedure changed while you were editing (a change was accepted or rejected). Reload to see it." : "Someone else saved this draft while you were editing. Reload to see their changes.");
         return Results.Ok(new { version = ver + 1, editedAt = Utc(now) });
     }
 
@@ -350,7 +367,7 @@ public static partial class ProcedureEndpoints
         var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
         var p = await ProcAsync(db, c, id); if (p == null) return Gone();
         var cid = Clean(req.Cid, 100);
-        if (cid.Length > 0 && p.SendCid == cid && p.Status == "in_review") return Results.Ok(new { status = p.Status }); // the same request twice
+        if (cid.Length > 0 && p.SendCid == cid && p.Status is "in_review" or "awaiting_approval") return Results.Ok(new { status = p.Status }); // the same request twice
         if (p.Status != "draft") return Conflict("It has already been sent for review.");
         if (!CanEdit(c, p)) return No($"Only {p.Author?.Name ?? "its author"} can send this draft for review.");
         if (p.Route == "approved") return Conflict("An approved document is published after its checks, not sent for review.");
@@ -371,17 +388,38 @@ public static partial class ProcedureEndpoints
         if (miss.Count > 0) return Bad($"Fill in {string.Join(", ", miss)} first.");
         // reviewers, approvers and times are chosen in the Send for Review window (brief 9.4t); without them, those already on the draft
         var rv = p.Reviewers; var ap = p.Approvers;
+        // a minor revision (typo-only) may go straight to approval, on the company's lighter route; never without approval
+        var minor = p.RevOf.Length > 0 && (req.Minor ?? p.Minor);
         if (req.Reviewers != null || req.Approvers != null)
         {
-            var (perr, r2, a2) = CheckPeople(await MembersAsync(db, ws), req.Reviewers, req.Approvers, p.Author?.Email ?? "", need: true);
+            var (perr, r2, a2) = CheckPeople(await MembersAsync(db, ws), minor ? Array.Empty<string>() : req.Reviewers, req.Approvers, p.Author?.Email ?? "", need: !minor);
             if (perr != null) return Bad(perr);
             rv = r2; ap = a2;
         }
+        if (minor)
+        {
+            var needAp = MinorApproversOf(await RulesOfAsync(db, ws));
+            if (ap.Count < needAp) return Bad(needAp == 1 ? "Add an approver." : $"A minor revision needs {needAp} approvers.");
+            if (req.Version != p.Version) return Conflict("The draft changed since you previewed it. Preview it again, then send it.");
+            var at = DateTime.UtcNow; var adays = Math.Clamp(req.ApproveDays ?? p.ApproveDays, 1, 60);
+            var mres = await db.Procedures.UpdateOneAsync(SameDraft(p.Id, p.Version), Builders<Procedure>.Update
+                .Set(x => x.Status, "awaiting_approval").Set(x => x.StatusAt, at).Set(x => x.Minor, true).Set(x => x.SendCid, cid)
+                .Set(x => x.Seen, "").Set(x => x.Shadow, "").Set(x => x.OwnerEdits, new List<ProcOwnerEditDoc>())
+                .Set(x => x.Approvers, ap).Set(x => x.Approver, ap[0]).Set(x => x.Approvals, new()).Set(x => x.ApproveDays, adays)
+                .Set(x => x.ApproveDue, AddWorkDays(at, adays)).Set(x => x.ReviewNote, Clean(req.Note, 2000)).Set(x => x.OpenItems, 0)
+                .Set(x => x.Version, p.Version + 1));
+            if (mres.MatchedCount == 0) return Conflict("The draft changed since you previewed it. Preview it again, then send it.");
+            await LogAsync(db, c, p, "", "to_approval", cid: cid, detail: "Minor revision: " + string.Join(", ", ap.Select(a => a.Name)));
+            await access.AuditAsync(http.User, ws, "proc.send", $"{p.Id}: {p.Title} (minor revision, for approval)");
+            return Results.Ok(new { status = "awaiting_approval" });
+        }
         if (rv.Count == 0 || ap.Count == 0) return Bad("Add at least one reviewer and one approver.");
         var rd = Math.Clamp(req.ReviewDays ?? p.ReviewDays, 1, 60); var ad = Math.Clamp(req.ApproveDays ?? p.ApproveDays, 1, 60);
+        var seen = SeenNow(p);
         var now = DateTime.UtcNow;
         var res = await db.Procedures.UpdateOneAsync(SameDraft(p.Id, p.Version), Builders<Procedure>.Update
             .Set(x => x.Status, "in_review").Set(x => x.StatusAt, now).Set(x => x.Reviewer, rv[0]).Set(x => x.SendCid, cid)
+            .Set(x => x.Seen, seen.Seen).Set(x => x.Shadow, seen.Shadow).Set(x => x.OwnerEdits, new List<ProcOwnerEditDoc>())
             .Set(x => x.Reviewers, rv).Set(x => x.Approvers, ap).Set(x => x.ReviewDays, rd).Set(x => x.ApproveDays, ad).Set(x => x.ReviewNote, Clean(req.Note, 2000))
             .Set(x => x.ReviewDue, AddWorkDays(now, rd)).Set(x => x.RevDone, new List<string>()).Set(x => x.OpenItems, 0)
             .Set(x => x.Agrees, p.Agrees.Where(a => a.Sug.Length > 0).ToList()) // agreements on last round's unfinished changes go

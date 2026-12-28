@@ -228,6 +228,16 @@ public class Procedure
     [BsonElement("copiedFrom"), BsonIgnoreIfDefault] public string CopiedFrom { get; set; } = "";
     /// <summary>a new revision: the approved procedure it revises (superseded by it when it is approved)</summary>
     [BsonElement("revOf"), BsonIgnoreIfDefault] public string RevOf { get; set; } = "";
+    /// <summary>a minor revision (brief 9.4av 5, typo-only changes): it goes straight to approval on the company's lighter route,
+    /// with at least the company's number of approvers; it can never skip approval</summary>
+    [BsonElement("minor"), BsonIgnoreIfDefault] public bool Minor { get; set; }
+    /// <summary>the procedure as reviewers saw it (the editor's document as JSON), kept when it is sent for review (brief 9.4ay)</summary>
+    [BsonElement("seen"), BsonIgnoreIfDefault] public string Seen { get; set; } = "";
+    /// <summary>what reviewers saw with the accepted suggestions applied, in the order they were accepted: the owner's own
+    /// edits while resolving are the difference between this and the procedure (brief 9.4ay gap 1)</summary>
+    [BsonElement("shadow"), BsonIgnoreIfDefault] public string Shadow { get; set; } = "";
+    /// <summary>each edit the owner saved while resolving: who, when and what (for the audit trail)</summary>
+    [BsonElement("ownerEdits")] public List<ProcOwnerEditDoc> OwnerEdits { get; set; } = new();
     [BsonElement("reviewers")] public List<ProcPersonDoc> Reviewers { get; set; } = new();
     [BsonElement("approvers")] public List<ProcPersonDoc> Approvers { get; set; } = new();
     [BsonElement("reviewDays")] public int ReviewDays { get; set; } = 5;
@@ -377,6 +387,9 @@ public class ProcCheckRules
     [BsonElement("types")] public List<ProcTypeDefDoc> Types { get; set; } = new();
     /// <summary>the company has switched the technical review (AI) on; it only runs when the server also has the AI service's key</summary>
     [BsonElement("tech"), BsonIgnoreIfDefault] public bool Tech { get; set; }
+    /// <summary>the approval route for minor revisions (brief 9.4av 5): how many approvers one needs, 1 to 3 (0 = the default, 1).
+    /// It is lighter than a full revision (no review round) but can never be turned off.</summary>
+    [BsonElement("minorApprovers"), BsonIgnoreIfDefault] public int MinorApprovers { get; set; }
     /// <summary>every change: who, when and what changed</summary>
     [BsonElement("log")] public List<ProcRulesLogDoc> Log { get; set; } = new();
 }
@@ -453,6 +466,18 @@ public class ProcApprovalDoc
     [BsonElement("at")] public DateTime At { get; set; }
     /// <summary>the approver's optional comment (9.4ao, screen 70b)</summary>
     [BsonElement("comment"), BsonIgnoreIfDefault] public string Comment { get; set; } = "";
+}
+
+/// <summary>An edit the owner saved while resolving (9.4ay gap 1): the step or section (Kind step | sec | ov), its number
+/// then, the field (text, info, notes, reading, holdPoint, roles, …, or add | del), who and when.</summary>
+public class ProcOwnerEditDoc
+{
+    [BsonElement("kind")] public string Kind { get; set; } = "step";
+    [BsonElement("on")] public string On { get; set; } = "";
+    [BsonElement("ref"), BsonIgnoreIfDefault] public string Ref { get; set; } = "";
+    [BsonElement("field")] public string Field { get; set; } = "";
+    [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
+    [BsonElement("at")] public DateTime At { get; set; }
 }
 
 /// <summary>A suggested change from a reviewer. Type: text | add | del | move | patch (suggesting mode, brief 9.4y), or the

@@ -85,6 +85,25 @@ public static class RbacSetup
         log.LogInformation("Dry Run module switched on for Jetty 3");
     }
 
+    /// <summary>
+    /// Procedures is on by default. This switches it on once for every workspace that existed before that; the audit entry
+    /// marks it done, so a workspace whose administrator later switches Procedures off keeps it off.
+    /// </summary>
+    public static async Task EnableProceduresOnceAsync(MongoStore db, ILogger log)
+    {
+        const string done = "module.default.proc";
+        if (await db.Audit.Find(x => x.Action == done).AnyAsync()) return;
+        var ids = (await db.Workspaces.Find(FilterDefinition<Workspace>.Empty).Project(x => x.Id).ToListAsync()).Prepend(Ws.Jetty3).Distinct().ToList();
+        foreach (var ws in ids)
+        {
+            var id = WorkspaceModule.Key(ws, "proc");
+            await db.Modules.ReplaceOneAsync(x => x.Id == id,
+                new WorkspaceModule { WorkspaceId = ws, Module = "proc", Id = id }, new ReplaceOptions { IsUpsert = true });
+        }
+        await db.InsertAuditAsync(new AuditEntry { Actor = "system", ActorName = "System", WorkspaceId = Ws.Jetty3, Action = done, Detail = $"Procedures switched on for {ids.Count} workspace(s) (on by default)" });
+        log.LogInformation("Procedures module switched on for {N} workspace(s)", ids.Count);
+    }
+
     public static async Task InitAsync(MongoStore db, IConfiguration cfg, ILogger log)
     {
         if (await db.Groups.Find(FilterDefinition<AccessGroup>.Empty).AnyAsync())

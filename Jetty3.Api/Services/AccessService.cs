@@ -68,10 +68,10 @@ public static class PermissionCatalog
 
 public static class Modules
 {
-    /// <summary>"proc" (Procedures) is in no default list: it stays off until an administrator switches it on for a workspace.</summary>
+    /// <summary>"proc" (Procedures) is on by default; an administrator can switch it off for a workspace in Settings.</summary>
     public static readonly string[] All = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs", "dry", "cool", "cert", "proc" };
-    public static readonly string[] Jetty3Default = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs", "dry", "cool" };
-    public static readonly string[] NewDefault = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs" };
+    public static readonly string[] Jetty3Default = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs", "dry", "cool", "proc" };
+    public static readonly string[] NewDefault = { "cadence", "org", "strategy", "wefs", "schedule", "risk", "docs", "proc" };
 }
 
 public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessService> log)

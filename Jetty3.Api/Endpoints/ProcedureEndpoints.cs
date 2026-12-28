@@ -10,7 +10,7 @@ namespace Jetty3.Api.Endpoints;
 /// The screens send one action at a time with a client-made id (cid) and get back the procedure as the server now has it.
 /// Who may do what comes from Settings › Roles, "Procedures" (proc.see, proc.perform, proc.verify, …); a step is signed
 /// by the person assigned to its role in the run's crew. Sign-offs, holds, deviations and the activity log are never edited;
-/// times are the server's. The tab only works where the "proc" module is switched on (off by default everywhere).</summary>
+/// times are the server's. The tab only works where the "proc" module is switched on (on by default; an administrator can switch it off).</summary>
 public static partial class ProcedureEndpoints
 {
     private const int MaxText = 4000, MaxReason = 1000, MaxFiles = 6, KeepCids = 400, UndoSeconds = 20;

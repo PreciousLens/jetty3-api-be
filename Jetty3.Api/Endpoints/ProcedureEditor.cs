@@ -35,7 +35,7 @@ public static partial class ProcedureEndpoints
     private static readonly Regex ChRe = new(@"^[A-Za-z0-9]{0,6}$"), IdRe = new(@"^[A-Za-z0-9_.\-]{1,60}$"), SchemeRe = new(@"^[a-z][a-z0-9+.\-]*:", RegexOptions.IgnoreCase);
     private const int MaxNotes = 20, MaxPics = 30, MaxStepFiles = 20, MaxLinks = 20, MaxRows = 60, MaxCols = 20, MaxLines = 100;
     private const int MaxParts = 20, MaxApps = 30, MaxBlocks = 200, MaxBlockRows = 200, MaxBlockCols = 12;
-    private static readonly string[] BlockKinds = { "p", "h", "li", "table", "pic", "file" }, PartKinds = { "safety", "appendices", "docs", "strategy", "sketch", "other" }, AppKinds = { "file", "table", "log", "text" };
+    private static readonly string[] BlockKinds = { "p", "h", "li", "table", "pic", "file" }, PartKinds = { "front", "safety", "appendices", "docs", "strategy", "sketch", "other" }, AppKinds = { "file", "table", "log", "text" };
     private static readonly Regex AppKeyRe = new(@"^[A-Z]?\d{0,2}[A-Z]?$");
 
     private static object BlockJson(ProcBlockDoc b) => new { t = b.T, text = b.Text.Length > 0 ? b.Text : null, head = b.Head, rows = b.Rows, file = b.File == null ? null : FileJson(b.File), cap = b.Cap.Length > 0 ? b.Cap : null };
@@ -338,6 +338,8 @@ public static partial class ProcedureEndpoints
         if (p.Route == "approved") return Conflict("An approved document is published after its checks, not sent for review.");
         if (req.Version != p.Version) return Conflict("The draft changed since you previewed it. Preview it again, then send it.");
         if (p.Steps.Count == 0) return Bad("Add at least one step before you send it.");
+        // an imported draft goes for review only once every step the import flagged is checked against the document (brief 9.4av)
+        if (p.Steps.FirstOrDefault(s => s.Flag.Length > 0) is { } fl) return Bad($"Step {fl.Ref} still needs checking against the original document.");
         if (p.Steps.FirstOrDefault(s => s.Text.Trim().Length == 0) is { } empty) return Bad($"Step {empty.Ref} has no wording yet.");
         if (p.Sections.FirstOrDefault(s => !p.Steps.Any(x => x.Section == s.Key)) is { } bare) return Bad($"Section {bare.Key} has no steps.");
         var o = p.Overview ?? new ProcOverviewDoc();

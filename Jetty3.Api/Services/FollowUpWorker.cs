@@ -84,7 +84,7 @@ public sealed class FollowUpWorker(IServiceProvider sp, IConfiguration cfg, IMai
             if (!n.Fu || (m.Empty && !n.FuNone)) continue;
             try
             {
-                var html = FollowUps.MailHtml(d.Data, m, appUrl, d.Ws, id => FollowUps.Token(dp, d.Ws, id, m.Name));
+                var html = FollowUps.MailHtml(d.Data, m, appUrl, d.Ws, id => FollowUps.Token(dp, d.Ws, id, m.Name, m.Email));
                 await mail.SendAsync(m.Email, m.Subject, html, ct);
                 list.Add((m, "sent"));
             }
@@ -116,7 +116,7 @@ public sealed class FollowUpWorker(IServiceProvider sp, IConfiguration cfg, IMai
             if (mine.Count == 0 || !await ClaimAsync(db, $"nudge|{email}|{d.Ws}|{iso}", ct)) continue;
             var body = $"Good morning {FollowUps.Enc(FollowUps.First(name))}. Today on {FollowUps.Enc(ws)}:<ul style=\"padding-left:18px;margin:8px 0\">" +
                 string.Concat(mine.Select(it => $"<li style=\"margin:3px 0\">{FollowUps.Enc(FollowUps.Str(it["title"]))}{(FollowUps.Due(it) < today ? $" <span style=\"color:#9a3128\">· was due {FollowUps.FDW(FollowUps.Due(it)!.Value)}</span>" : "")}</li>")) + "</ul>";
-            var href = $"{appUrl}/?fu={Uri.EscapeDataString(FollowUps.Token(dp, d.Ws, null, name))}&v=mine";
+            var href = $"{appUrl}/?fu={Uri.EscapeDataString(FollowUps.Token(dp, d.Ws, null, name, email))}&v=mine";
             try { await mail.SendAsync(email, $"{ws}: {mine.Count} action{(mine.Count == 1 ? "" : "s")} today", FollowUps.NoticeHtml($"Today's actions · {FollowUps.FDW(today)}", body, href, "My actions"), ct); }
             catch (Exception e) { log.LogError(e, "Nudge to {Email} failed", email); }
         }
@@ -171,7 +171,9 @@ public sealed class ChangeNotifyWorker(IServiceProvider sp, NotifyQueue queue, I
         var actorName = PersonName.Clean((await db.Users.Find(x => x.Email == c.Actor).FirstOrDefaultAsync(ct))?.DisplayName);
         var who = string.IsNullOrWhiteSpace(actorName) ? (c.Actor.Contains('@') ? AccessNames.FromEmail(c.Actor) : c.Actor) : actorName;
         var appUrl = FollowUps.AppUrl(cfg); var ws = FollowUps.WsName(after);
-        string Href(string id, string name) => $"{appUrl}/?fu={Uri.EscapeDataString(FollowUps.Token(dp, c.Ws, id, name))}&v=act";
+        // the owner's link opens the action's page without signing in; the raiser's (not an owner) opens the board after sign-in
+        string Href(string id, string name, string email) => $"{appUrl}/?fu={Uri.EscapeDataString(FollowUps.Token(dp, c.Ws, id, name, email))}&v=act";
+        string BoardHref(string id, string name) => $"{appUrl}/?fu={Uri.EscapeDataString(FollowUps.Token(dp, c.Ws, id, name))}&v=board";
 
         foreach (var it in FollowUps.Items(after))
         {
@@ -187,7 +189,7 @@ public sealed class ChangeNotifyWorker(IServiceProvider sp, NotifyQueue queue, I
                 var due = FollowUps.Due(it);
                 var body = $"{FollowUps.Enc(who)} gave you an action on {FollowUps.Enc(ws)}:<p style=\"margin:10px 0;font-weight:600\">{FollowUps.Enc(title)}</p>" +
                            $"<span style=\"color:#667085\">{FollowUps.Enc(FollowUps.PhaseName(it))}{(due != null ? " · due " + FollowUps.FDW(due.Value) : "")}</span>";
-                await Send(email, $"{ws}: new action for you · {title}", FollowUps.NoticeHtml("New action for you", body, Href(id, name), "Open the action"), ct);
+                await Send(email, $"{ws}: new action for you · {title}", FollowUps.NoticeHtml("New action for you", body, Href(id, name, email), "Open the action"), ct);
             }
             // marked done (waiting for the chair, or closed)
             var nowReq = it["doneReq"] is JsonObject && was?["doneReq"] is not JsonObject;
@@ -199,7 +201,7 @@ public sealed class ChangeNotifyWorker(IServiceProvider sp, NotifyQueue queue, I
             var b2 = $"{FollowUps.Enc(by)} marked this done on {FollowUps.Enc(ws)}:<p style=\"margin:10px 0;font-weight:600\">{FollowUps.Enc(title)}</p>" +
                      (note.Length > 0 ? $"<p style=\"margin:0 0 8px;color:#475467\">“{FollowUps.Enc(note)}”</p>" : "") +
                      (nowReq ? "It's waiting for the chair to confirm it." : "It's closed on the board.");
-            await Send(raiser, $"{ws}: “{title}” marked done", FollowUps.NoticeHtml("An action you raised is marked done", b2, Href(id, by), "Open the action"), ct);
+            await Send(raiser, $"{ws}: “{title}” marked done", FollowUps.NoticeHtml("An action you raised is marked done", b2, BoardHref(id, by), "Open the action"), ct);
         }
     }
 

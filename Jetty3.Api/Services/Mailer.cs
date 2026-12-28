@@ -23,7 +23,7 @@ public sealed class SmtpMailer(IConfiguration cfg, ILogger<SmtpMailer> log) : IM
         if (!Enabled) { log.LogDebug("Mail not configured; not sending \"{Subject}\" to {To}", subject, to); return; }
         using var msg = new MailMessage
         {
-            From = new MailAddress(cfg["Mail:From"] ?? "t7orcsu@nlng.com", cfg["Mail:FromName"] ?? "T7 Start-Up"),
+            From = new MailAddress(cfg["Mail:From"] ?? "t7orcsu@nlng.com", cfg["Mail:FromName"] ?? "T7 Commissioning & Start-Up"),
             Subject = subject, Body = html, IsBodyHtml = true,
             BodyEncoding = System.Text.Encoding.UTF8, SubjectEncoding = System.Text.Encoding.UTF8,
         };

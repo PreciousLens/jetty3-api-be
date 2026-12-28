@@ -125,12 +125,20 @@ public static partial class FollowUps
         var main = carried.Select(it => new Entry(it, "carried")).Concat(open.Where(it => Due(it) >= s.N0 && Due(it) <= s.N1).Select(it => new Entry(it, IsNew(it) ? "new" : ""))).ToList();
         int Rk(string t) => t == "carried" ? 0 : t == "new" ? 1 : 2;
         main = main.OrderBy(x => Rk(x.Tag)).ThenBy(x => Due(x.It)).ToList();
-        var soon = open.Where(it => Due(it) > s.N1 && Due(it) <= s.S1).OrderBy(Due).Select(it => new Entry(it, IsNew(it) ? "new" : "")).ToList();
-        var ws = WsName(doc); var n = main.Count;
-        var when = mode == "weekly" ? "next week" : mode == "morning" ? "today" : "for tomorrow";
+        // "Coming up" is only in the weekly email
+        var soon = mode != "weekly" ? [] : open.Where(it => Due(it) > s.N1 && Due(it) <= s.S1).OrderBy(Due).Select(it => new Entry(it, IsNew(it) ? "new" : "")).ToList();
+        var n = main.Count;
         return new Mail(name, mode, s, closed, carried.Count, main, soon, Clock(SendAt(r, mode)), today,
-            $"{ws} {(mode == "weekly" ? "weekly " : "")}cadence follow-up · {n} action{(n == 1 ? "" : "s")} {when}",
-            EmailOf(doc, name), n == 0 && soon.Count == 0);
+            SubjectOf(WsName(doc), mode, n, carried.Count), EmailOf(doc, name), n == 0 && soon.Count == 0);
+    }
+
+    /// <summary>Daily: "Jetty 3 cadence · 3 actions for tomorrow · 1 carried over" ("today" in the morning; the last part only
+    /// when something is carried over). Weekly: "Jetty 3 weekly cadence · 5 actions next week".</summary>
+    public static string SubjectOf(string ws, string mode, int n, int carried)
+    {
+        var acts = $"{n} action{(n == 1 ? "" : "s")}";
+        if (mode == "weekly") return $"{ws} weekly cadence · {acts} next week";
+        return $"{ws} cadence · {acts} {(mode == "morning" ? "today" : "for tomorrow")}" + (carried > 0 ? $" · {carried} carried over" : "");
     }
 
     public static List<Mail> People(JsonObject doc, Rules r, string mode, int today)
@@ -158,9 +166,17 @@ public static partial class FollowUps
 
     // ---------- email links (personal, 7 days) ----------
     private const string Purpose = "T7.Cadence.FollowUp.v1";
-    public sealed record Link(string W, string? I, string B);
-    public static string Token(IDataProtectionProvider dp, string ws, string? id, string by, TimeSpan? life = null) =>
-        dp.CreateProtector(Purpose).ToTimeLimitedDataProtector().Protect(JsonSerializer.Serialize(new Link(ws, id, by)), life ?? TimeSpan.FromDays(7));
+    /// <summary>W workspace, I action (null = all of the person's actions), B the person's name on the board, E their email then.</summary>
+    public sealed record Link(string W, string? I, string B, string? E = null);
+    public static string Token(IDataProtectionProvider dp, string ws, string? id, string by, string? email = null, TimeSpan? life = null) =>
+        dp.CreateProtector(Purpose).ToTimeLimitedDataProtector().Protect(JsonSerializer.Serialize(new Link(ws, id, by, (email ?? "").Trim().ToLowerInvariant())), life ?? TimeSpan.FromDays(7));
+    /// <summary>A link opens the pages without signing in only while the board still has the same email for that person
+    /// (a link minted for an email that has since changed, or with none, stops working).</summary>
+    public static bool LinkHolds(JsonObject doc, Link l) => !string.IsNullOrEmpty(l.E) && EmailOf(doc, l.B) == l.E;
+    /// <summary>What a link may answer without signing in: Mark done, New date or Add update, on an action the person owns
+    /// (the one action in the link, or any of theirs for a "mine" link).</summary>
+    public static bool LinkAllows(Link l, string ws, string id, IReadOnlyCollection<string> owners, string kind) =>
+        l.W == ws && (l.I == null || l.I == id) && owners.Contains(l.B) && kind is ("done" or "date" or "upd");
     /// <summary>null = not a valid link; throws <see cref="CryptographicException"/> when it has expired or was tampered with.</summary>
     public static Link? Read(IDataProtectionProvider dp, string token) =>
         JsonSerializer.Deserialize<Link>(dp.CreateProtector(Purpose).ToTimeLimitedDataProtector().Unprotect(token));
@@ -174,59 +190,120 @@ public static partial class FollowUps
 
     // ---------- email markup (the page's email, with inline styles for mail clients) ----------
     private static string E(string? s) => WebUtility.HtmlEncode(s ?? "");
-    private const string Font = "font-family:Segoe UI,Inter,Arial,sans-serif";
-    private static string Btn(string href, string text, bool primary = false) =>
-        $"<a href=\"{E(href)}\" style=\"display:inline-block;{Font};font-size:12px;font-weight:600;text-decoration:none;border-radius:7px;padding:6px 11px;white-space:nowrap;" +
-        (primary ? "background:#13369a;color:#ffffff;border:1px solid #13369a" : "background:#ffffff;color:#101828;border:1px solid #9aa5b1") + $"\">{text}</a>";
+    // The follow-up email: Outlook-safe (tables with bgcolor and inline styles; no div backgrounds, no inline-block buttons;
+    // link text wrapped in <font color> so Outlook keeps the colour). Rounded corners show everywhere but classic Outlook,
+    // which shows square ones; its button is rounded with VML. The page's preview (fuMailHTML in engine.js) builds the same markup.
+    private const string MF = "font-family:'Segoe UI',Arial,sans-serif";
+    private const string TB = "role=\"presentation\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\"";
+    public static string MailTag(string t) => t is not ("carried" or "new") ? "" :
+        $"<table {TB} style=\"margin:0 0 4px\"><tr><td bgcolor=\"{(t == "carried" ? "#fbe9e8" : "#eaf0fb")}\" style=\"background:{(t == "carried" ? "#fbe9e8" : "#eaf0fb")};border-radius:4px;padding:1px 6px;{MF};font-size:11px;font-weight:bold;color:{(t == "carried" ? "#9a3128" : "#1d3f9a")};line-height:16px\">{(t == "carried" ? "Carried over" : "New")}</td></tr></table>";
+    private static string Colored(string color, string text) => $"<font color=\"{color}\"><span style=\"color:{color}\">{text}</span></font>";
 
     public static string MailHtml(JsonObject doc, Mail m, string appUrl, string ws, Func<string?, string> token)
     {
-        var meet = m.Mode == "weekly" ? "weekly cadence meeting" : "cadence meeting";
-        var link = (string? id, string v) => $"{appUrl}/?fu={Uri.EscapeDataString(token(id))}&v={v}";
-        string Tag(string t) => t == "carried" ? "<span style=\"font-size:11px;font-weight:600;padding:1px 6px;border-radius:5px;background:#fbe9e8;color:#9a3128\">Carried over</span>"
-            : t == "new" ? "<span style=\"font-size:11px;font-weight:600;padding:1px 6px;border-radius:5px;background:#f1ecfb;color:#5a3fb0\">New</span>" : "";
-        string Ref(JsonObject it) => E(string.Join(" · ", new[] { PhaseName(it), Str(it["sn"]) is { Length: > 0 } sn ? "#" + sn : "" }.Where(x => x.Length > 0)));
+        string Href(string? id, string v) => $"href=\"{E($"{appUrl}/?fu={Uri.EscapeDataString(token(id))}&v={v}" + (m.Mode == "evening" ? "" : $"&m={m.Mode}"))}\"";
+        string Title(JsonObject it) => E(Str(it["title"]) is { Length: > 0 } t ? t : "(untitled action)");
         string Card(Entry x)
         {
             var id = Str(x.It["id"]); var due = Due(x.It);
-            var extra = x.Tag == "carried" && due != null ? " · was due " + FDW(due.Value) : m.Mode == "weekly" && due != null ? " · " + FDW(due.Value) : "";
-            return $"<table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"border:1px solid #e4e7ec;border-radius:9px;margin:0 0 8px;border-collapse:separate\"><tr>" +
-                $"<td style=\"padding:10px 8px 10px 12px;{Font}\">{(x.Tag.Length > 0 ? $"<div style=\"margin:0 0 3px\">{Tag(x.Tag)}</div>" : "")}" +
-                $"<a href=\"{E(link(id, "act"))}\" style=\"color:#101828;text-decoration:none;font-size:14px;line-height:1.4\">{E(Str(x.It["title"]) is { Length: > 0 } t ? t : "(untitled action)")}</a>" +
-                $"<div style=\"font-size:12px;color:#667085;margin-top:2px\">{Ref(x.It)}{extra}</div></td>" +
-                $"<td width=\"1\" style=\"padding:10px 12px 10px 0;text-align:right\">{Btn(link(id, "done"), "&#10003;&nbsp;Mark done")}</td></tr></table>";
+            var sub = (m.Mode == "weekly" && due != null ? E(FDW(due.Value)) + " &middot; " : "") + E(PhaseName(x.It));
+            return $"<table {TB} width=\"100%\" style=\"margin:0 0 8px;border-collapse:separate\"><tr><td bgcolor=\"#f9fafb\" style=\"background:#f9fafb;border:1px solid #eceff3;border-radius:9px;padding:11px 12px\">" +
+                   $"<table {TB} width=\"100%\"><tr><td valign=\"middle\" style=\"{MF}\">{MailTag(x.Tag)}" +
+                   $"<a {Href(id, "act")} style=\"color:#101828;text-decoration:none;font-size:14px;font-weight:bold;line-height:20px\">{Colored("#101828", Title(x.It))}</a>" +
+                   $"<div style=\"{MF};font-size:12px;color:#667085;line-height:18px;margin-top:2px\">{sub}</div></td>" +
+                   $"<td width=\"96\" align=\"right\" valign=\"middle\" nowrap=\"nowrap\" style=\"{MF};font-size:13px;white-space:nowrap;padding-left:8px\"><a {Href(id, "done")} style=\"color:#13369a;text-decoration:none\"><span style=\"color:#13369a\">&#10003;&nbsp;Mark&nbsp;done</span></a></td></tr></table></td></tr></table>";
         }
-        var s = m.S;
-        var sb = new StringBuilder();
-        sb.Append($"<div style=\"background:#f5f7fb;padding:20px 0\"><div style=\"max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e4e7ec;border-radius:12px;padding:20px 20px 16px;{Font};color:#101828\">");
-        sb.Append($"<div style=\"font-size:16px;font-weight:600;margin:0 0 12px\">{E(m.Subject)}</div>");
-        sb.Append($"<p style=\"font-size:14px;margin:0 0 4px;line-height:1.5\">Hi {E(First(m.Name))},</p>");
-        sb.Append($"<p style=\"font-size:14px;margin:0 0 4px;line-height:1.5\">Follow-up from {(m.Mode == "morning" ? "yesterday's" : m.Mode == "weekly" ? "this week's" : "today's")} {E(WsName(doc))} {meet}.</p>");
-        sb.Append("<table role=\"presentation\" width=\"100%\" cellspacing=\"8\" cellpadding=\"0\" style=\"margin:8px -8px 0\"><tr>");
-        sb.Append($"<td width=\"50%\" style=\"background:#e7f4ea;color:#22693f;border-radius:9px;padding:8px 11px;{Font}\"><div style=\"font-size:12px\">{s.PLbl}</div><div style=\"font-size:18px;font-weight:600\">{m.Closed} closed</div></td>");
-        sb.Append($"<td width=\"50%\" style=\"background:#fbe9e8;color:#9a3128;border-radius:9px;padding:8px 11px;{Font}\"><div style=\"font-size:12px\">{s.PLbl}</div><div style=\"font-size:18px;font-weight:600\">{m.Carried} carried over</div></td></tr></table>");
-        sb.Append($"<div style=\"font-size:13px;font-weight:600;margin:16px 0 7px\">{E(s.NLbl)} ({m.Main.Count})</div>");
-        sb.Append(m.Main.Count > 0 ? string.Concat(m.Main.Select(Card)) : "<div style=\"color:#667085;font-size:13px;padding:6px 2px\">Nothing due.</div>");
+        string Head(string lbl, int n)
+        {
+            var i = lbl.IndexOf(" · ", StringComparison.Ordinal);
+            var (h, rest) = i < 0 ? (lbl, "") : (lbl[..i], lbl[(i + 3)..]);
+            return $"<p style=\"margin:26px 0 14px;{MF};font-size:13px;color:#475467\"><b style=\"color:#475467\">{E(h)}</b> <span style=\"color:#98a2b3\">{(rest.Length > 0 ? "&middot; " + E(rest) + " " : "")}&middot; {n} action{(n == 1 ? "" : "s")}</span></p>";
+        }
+        var s = m.S; var sb = new StringBuilder();
+        sb.Append($"<table {TB} width=\"100%\" bgcolor=\"#f5f7fb\" style=\"background:#f5f7fb\"><tr><td align=\"center\" style=\"padding:20px 10px\">");
+        sb.Append($"<table {TB} width=\"600\" style=\"width:100%;max-width:600px\"><tr><td bgcolor=\"#ffffff\" style=\"background:#ffffff;border:1px solid #e4e7ec;border-radius:12px;padding:22px 22px 18px;{MF};color:#101828\">");
+        sb.Append($"<p style=\"margin:0 0 4px;{MF};font-size:14px;line-height:21px\">Hi {E(First(m.Name))},</p>");
+        sb.Append($"<p style=\"margin:0 0 14px;{MF};font-size:14px;line-height:21px\">Here are your actions from {(m.Mode == "morning" ? "yesterday's" : m.Mode == "weekly" ? "this week's" : "today's")} {E(WsName(doc))} cadence meeting.</p>");
+        sb.Append($"<table {TB} width=\"100%\"><tr><td bgcolor=\"#f2f4f7\" style=\"background:#f2f4f7;border-radius:9px;padding:10px 12px;{MF};font-size:14px\"><span style=\"color:#667085\">{E(s.PLbl)}</span>&nbsp;&nbsp;<b style=\"color:#22693f\">{m.Closed} closed</b>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<b style=\"color:#9a3128\">{m.Carried} carried over</b></td></tr></table>");
+        sb.Append(Head(s.NLbl, m.Main.Count));
+        sb.Append(m.Main.Count > 0 ? string.Concat(m.Main.Select(Card)) : $"<p style=\"margin:0;{MF};font-size:13px;color:#667085\">Nothing due.</p>");
         if (m.Soon.Count > 0)
         {
-            sb.Append($"<div style=\"font-size:13px;font-weight:600;margin:16px 0 7px;color:#667085\">{E(s.Soon)} ({m.Soon.Count})</div>");
+            sb.Append(Head(s.Soon, m.Soon.Count));
             foreach (var x in m.Soon)
-                sb.Append($"<div style=\"font-size:13px;padding:7px 0;border-top:1px solid #eef1f4\"><span style=\"color:#667085;display:inline-block;min-width:86px\">{(Due(x.It) is { } d ? FDW(d) : "")}</span> " +
-                          $"<a href=\"{E(link(Str(x.It["id"]), "act"))}\" style=\"color:#101828;text-decoration:none\">{E(Str(x.It["title"]))}</a> {(x.Tag == "new" ? Tag("new") : "")}</div>");
+                sb.Append($"<table {TB} width=\"100%\"><tr><td width=\"96\" valign=\"top\" style=\"{MF};font-size:13px;color:#667085;padding:7px 0;border-top:1px solid #eef1f4\">{(Due(x.It) is { } d ? FDW(d) : "")}</td>" +
+                          $"<td valign=\"top\" style=\"{MF};font-size:13px;padding:7px 0;border-top:1px solid #eef1f4\"><a {Href(Str(x.It["id"]), "act")} style=\"color:#344054;text-decoration:none\">{Colored("#344054", Title(x.It))}</a>" +
+                          $"{(x.Tag == "new" ? "<span style=\"color:#1d3f9a;font-size:11px;font-weight:bold\">&nbsp;&middot; New</span>" : "")}</td></tr></table>");
         }
-        sb.Append($"<div style=\"border-top:1px solid #eef1f4;margin-top:12px;padding-top:12px\">{Btn(link(null, "mine"), "Update all")}" +
-                  $"<span style=\"float:right;font-size:13px;line-height:30px\"><a href=\"{E(link(null, "mine"))}\" style=\"color:#13369a\">All my actions</a> · <a href=\"{E(link(null, "board"))}\" style=\"color:#13369a\">Open board</a></span></div>");
-        sb.Append("<p style=\"font-size:11.5px;color:#667085;line-height:1.5;margin:12px 0 0\">New actions count as accepted unless you ask for a new date or reassign. Tap an action to do that. Links are personal and expire in 7 days.</p>");
-        sb.Append($"<p style=\"font-size:11.5px;color:#98a2b3;margin:8px 0 0\">T7 Commissioning &amp; Start-Up · you can change these emails in Settings › You › Notifications.</p></div></div>");
+        var mine = Href(null, "mine");
+        sb.Append($"<div style=\"margin:14px 0 0\"><!--[if mso]><v:roundrect xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:w=\"urn:schemas-microsoft-com:office:word\" {mine} style=\"height:36px;v-text-anchor:middle;width:170px\" arcsize=\"20%\" stroke=\"f\" fillcolor=\"#13369a\"><w:anchorlock/><center style=\"color:#ffffff;{MF};font-size:13px;font-weight:bold\">Update my actions</center></v:roundrect><![endif]-->" +
+                  $"<!--[if !mso]><!--><table {TB}><tr><td bgcolor=\"#13369a\" style=\"background:#13369a;border-radius:7px;padding:9px 16px;{MF};font-size:13px;font-weight:bold\"><a {mine} style=\"color:#ffffff;text-decoration:none\"><span style=\"color:#ffffff\">Update my actions</span></a></td></tr></table><!--<![endif]--></div>");
+        sb.Append($"<p style=\"margin:14px 0 0;{MF};font-size:11.5px;line-height:17px;color:#98a2b3\">New actions count as accepted unless you ask for a new date. Links are personal and expire in 7 days &middot; Change these emails in Settings.</p>");
+        sb.Append("</td></tr></table></td></tr></table>");
         return sb.ToString();
     }
 
-    /// <summary>A short notice (assignment, marked done, nudge, weekly, access) in the same look.</summary>
-    public static string NoticeHtml(string heading, string bodyHtml, string? buttonHref = null, string? buttonText = null) =>
-        $"<div style=\"background:#f5f7fb;padding:20px 0\"><div style=\"max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e4e7ec;border-radius:12px;padding:20px;{Font};color:#101828\">" +
-        $"<div style=\"font-size:12px;font-weight:600;color:#13369a;margin:0 0 10px\">T7 Commissioning &amp; Start-Up</div><div style=\"font-size:16px;font-weight:600;margin:0 0 10px\">{E(heading)}</div>" +
-        $"<div style=\"font-size:14px;line-height:1.5\">{bodyHtml}</div>" + (buttonHref != null ? $"<div style=\"margin-top:16px\">{Btn(buttonHref, buttonText ?? "Open", true)}</div>" : "") +
-        "<p style=\"font-size:11.5px;color:#98a2b3;margin:16px 0 0\">You can change these emails in Settings › You › Notifications.</p></div></div>";
+    // ---------- the pages a follow-up link opens (no sign-in: the link is the key) ----------
+    public sealed record PageItem(string Id, string Title, string Phase, string? Due, string Tag, string Wait, string RaisedBy, string Desc, string? UpdAt, string Upd, string UpdBy);
+    public sealed record Page(string Ws, string WsName, string Name, string First, string Mode, string Today, string SumLbl, int Closed, int Carried,
+        string Head, string HeadDate, List<PageItem> Main, List<PageItem> Later, bool Note, bool Confirm, string? Only);
+
+    /// <summary>The person's own live actions: those due by the next cadence (carried over first, then new), and Later.</summary>
+    public static Page PageFor(JsonObject doc, Rules r, Link l, string mode, int today, Func<string, string> nameOfEmail)
+    {
+        var s = SpanOf(r, mode, today); var name = l.B;
+        var L = Items(doc).Where(it => St(it) != "update" && Owners(it).Contains(name)).ToList();
+        var closed = L.Count(it => St(it) == "done" && Dn(Str(it["doneAt"])) is { } d && d >= s.P0 && d <= s.P1);
+        var live = L.Where(it => Open(it) || Needs(it)).ToList();
+        var carried = live.Count(it => Open(it) && !Needs(it) && Due(it) is { } d && d <= s.P1);
+        bool IsNew(JsonObject it) => Dn(Str(it["created"])) is { } c && c >= s.P0;
+        PageItem Dto(JsonObject it)
+        {
+            var due = Due(it);
+            var (at, upd, by) = Latest(it);
+            var rb = Str(it["raisedBy"]).Trim().ToLowerInvariant();
+            return new PageItem(Str(it["id"]), Str(it["title"]) is { Length: > 0 } t ? t : "(untitled action)", PhaseName(it), due is { } x ? Iso(x) : null,
+                due is { } dd && dd <= s.P1 ? "carried" : IsNew(it) ? "new" : "", AwaitDone(it) ? "done" : AwaitDate(it) ? "date" : "",
+                rb.Length == 0 ? "" : nameOfEmail(rb), Plain(Str(it["desc"])).Trim(), at, upd, by);
+        }
+        int Rk(PageItem p) => p.Tag == "carried" ? 0 : p.Tag == "new" ? 1 : 2;
+        var main = live.Where(it => Due(it) is { } d && d <= s.N1).Select(Dto).OrderBy(Rk).ThenBy(p => p.Due, StringComparer.Ordinal).ToList();
+        var later = live.Where(it => Due(it) is not { } d || d > s.N1).Select(Dto).Select(p => p with { Tag = p.Tag == "carried" ? "" : p.Tag })
+            .OrderBy(p => p.Due == null).ThenBy(p => p.Due, StringComparer.Ordinal).ToList();
+        var i = s.NLbl.IndexOf(" · ", StringComparison.Ordinal);
+        return new Page(l.W, WsName(doc), name, First(name), mode, Iso(today), s.PLbl, closed, carried,
+            i < 0 ? s.NLbl : s.NLbl[..i], i < 0 ? "" : s.NLbl[(i + 3)..], main, later, r.Note, r.Confirm, l.I);
+    }
+
+    /// <summary>The latest update on an action: its day, the text, and who wrote it (updates end in "(Name)").</summary>
+    public static (string? At, string Text, string By) Latest(JsonObject it)
+    {
+        var last = (it["log"] as JsonArray)?.OfType<JsonObject>().Where(x => Plain(Str(x["t"])).Trim().Length > 0).OrderBy(x => Str(x["d"]), StringComparer.Ordinal).LastOrDefault();
+        if (last == null) return (null, "", "");
+        var lines = Regex.Replace(Str(last["t"]), @"<br\s*/?>|</(div|p|li)>", "\n", RegexOptions.IgnoreCase);
+        var line = WebUtility.HtmlDecode(Regex.Replace(lines, "<[^>]+>", "")).Split('\n').Select(x => x.Trim()).LastOrDefault(x => x.Length > 0) ?? "";
+        var mm = Regex.Match(line, @"^(.*\S)\s*\(([^()]+)\)$");
+        return (Str(last["d"]), mm.Success ? mm.Groups[1].Value : line, mm.Success ? mm.Groups[2].Value.Trim() : "");
+    }
+
+    /// <summary>A short notice (assignment, marked done, nudge, weekly, access) in the same Outlook-safe look.</summary>
+    public static string NoticeHtml(string heading, string bodyHtml, string? buttonHref = null, string? buttonText = null)
+    {
+        var sb = new StringBuilder();
+        sb.Append($"<table {TB} width=\"100%\" bgcolor=\"#f5f7fb\" style=\"background:#f5f7fb\"><tr><td align=\"center\" style=\"padding:20px 10px\">");
+        sb.Append($"<table {TB} width=\"600\" style=\"width:100%;max-width:600px\"><tr><td bgcolor=\"#ffffff\" style=\"background:#ffffff;border:1px solid #e4e7ec;border-radius:12px;padding:22px 22px 18px;{MF};color:#101828\">");
+        sb.Append($"<p style=\"margin:0 0 10px;{MF};font-size:12px;font-weight:bold;color:#13369a\">T7 Commissioning &amp; Start-Up</p>");
+        sb.Append($"<p style=\"margin:0 0 10px;{MF};font-size:16px;font-weight:bold;color:#101828\">{E(heading)}</p>");
+        sb.Append($"<div style=\"{MF};font-size:14px;line-height:21px\">{bodyHtml}</div>");
+        if (buttonHref != null)
+        {
+            var h = $"href=\"{E(buttonHref)}\""; var t = E(buttonText ?? "Open");
+            sb.Append($"<div style=\"margin:16px 0 0\"><!--[if mso]><v:roundrect xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:w=\"urn:schemas-microsoft-com:office:word\" {h} style=\"height:36px;v-text-anchor:middle;width:170px\" arcsize=\"20%\" stroke=\"f\" fillcolor=\"#13369a\"><w:anchorlock/><center style=\"color:#ffffff;{MF};font-size:13px;font-weight:bold\">{t}</center></v:roundrect><![endif]-->" +
+                      $"<!--[if !mso]><!--><table {TB}><tr><td bgcolor=\"#13369a\" style=\"background:#13369a;border-radius:7px;padding:9px 16px;{MF};font-size:13px;font-weight:bold\"><a {h} style=\"color:#ffffff;text-decoration:none\"><span style=\"color:#ffffff\">{t}</span></a></td></tr></table><!--<![endif]--></div>");
+        }
+        sb.Append($"<p style=\"margin:16px 0 0;{MF};font-size:11.5px;line-height:17px;color:#98a2b3\">Change these emails in Settings.</p></td></tr></table></td></tr></table>");
+        return sb.ToString();
+    }
     public static string Enc(string? s) => E(s);
 
     // ---------- an owner's response (from the email page or "Your response" in the panel) ----------

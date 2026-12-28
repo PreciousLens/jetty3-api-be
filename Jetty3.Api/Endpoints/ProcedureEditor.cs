@@ -18,8 +18,12 @@ public static partial class ProcedureEndpoints
     public record EdFileB(string? Id, string? Name, string? Type, long? Size);
     public record EdPicB(EdFileB? File, string? Cap);
     public record EdStepB(string? Id, string? Text, string[]? Roles, string? Other, string? Info, EdNoteB[]? Notes, EdReadingB? Reading, bool? Photo, bool? Comment,
-        bool? HoldPoint, bool? Verify, string? Starts, string[][]? Table, EdPicB[]? Pics, EdFileB[]? Files, string[]? Links, string? Flag, bool? Pid, bool? RvDel = null, string? Saved = null);
-    public record EdSectionB(string? Id, string? Ch, string? Title, string[]? Init, string[]? Fin, EdStepB[]? Steps, EdNoteB[]? Notes = null, string? InitLabel = null, string? FinLabel = null);
+        bool? HoldPoint, bool? Verify, string? Starts, string[][]? Table, EdPicB[]? Pics, EdFileB[]? Files, string[]? Links, string? Flag, bool? Pid, bool? RvDel = null, string? Saved = null,
+        string? No = null, string? Head = null, EdLineupB? Lineup = null);
+    /// <summary>a line-up check (9.4az): the kind and its items</summary>
+    public record EdLineupB(string? Kind, EdLineupRowB[]? Rows);
+    public record EdLineupRowB(string? N, string? Tag, string? Desc, string? Pefs, string? Req);
+    public record EdSectionB(string? Id, string? Ch, string? Title, string[]? Init, string[]? Fin, EdStepB[]? Steps, EdNoteB[]? Notes = null, string? InitLabel = null, string? FinLabel = null, string? No = null);
     public record EdBlockB(string? T, string? Text, string[]? Head, string[][]? Rows, EdFileB? File, string? Cap);
     public record EdPartB(string? N, string? Title, string? Kind, EdBlockB[]? Blocks);
     public record EdAppB(string? Id, string? Key, string? Title, string? Kind, EdBlockB[]? Blocks);
@@ -34,7 +38,19 @@ public static partial class ProcedureEndpoints
     private static readonly string[] NoteKinds = { "danger", "warning", "caution", "note" };
     private static readonly Regex ChRe = new(@"^[A-Za-z0-9]{0,6}$"), IdRe = new(@"^[A-Za-z0-9_.\-]{1,60}$"), SchemeRe = new(@"^[a-z][a-z0-9+.\-]*:", RegexOptions.IgnoreCase);
     private const int MaxNotes = 20, MaxPics = 30, MaxStepFiles = 20, MaxLinks = 20, MaxRows = 60, MaxCols = 20, MaxLines = 100;
-    private const int MaxParts = 20, MaxApps = 30, MaxBlocks = 200, MaxBlockRows = 200, MaxBlockCols = 12;
+    private const int MaxParts = 20, MaxApps = 30, MaxBlocks = 200, MaxBlockRows = 200, MaxBlockCols = 30, MaxLineupRows = 300;
+    private static readonly HashSet<string> LineupKinds = new() { "Manual valves", "Control valves", "Spades and blinds", "Relief valves", "Other" };
+    /// <summary>a line-up as sent: a known kind, items with something in them; null when there is none</summary>
+    private static ProcLineupDoc? Lineup(EdLineupB? l)
+    {
+        if (l == null) return null;
+        var rows = (l.Rows ?? Array.Empty<EdLineupRowB>()).Where(r => r != null).Take(MaxLineupRows)
+            .Select(r => new ProcLineupRowDoc { N = Clean(r.N, 24), Tag = Clean(r.Tag, 80), Desc = Clean(r.Desc, 1000), Pefs = Clean(r.Pefs, 80), Req = Clean(r.Req, 80) })
+            .Where(r => (r.N + r.Tag + r.Desc + r.Pefs + r.Req).Length > 0).ToList();
+        return new ProcLineupDoc { Kind = LineupKinds.Contains(l.Kind ?? "") ? l.Kind! : "Other", Rows = rows };
+    }
+    private static object? LineupJson(ProcLineupDoc? l) => l == null ? null : new { kind = l.Kind, rows = l.Rows.Select(r => new { n = r.N, tag = r.Tag, desc = r.Desc, pefs = r.Pefs, req = r.Req }) };
+    private static EdLineupB? LineupEd(ProcLineupDoc? l) => l == null ? null : new EdLineupB(l.Kind, l.Rows.Select(r => new EdLineupRowB(r.N, r.Tag, r.Desc, r.Pefs, r.Req)).ToArray());
     private static readonly string[] BlockKinds = { "p", "h", "li", "table", "pic", "file" }, PartKinds = { "front", "safety", "appendices", "docs", "strategy", "sketch", "other" }, AppKinds = { "file", "table", "log", "text" };
     private static readonly Regex AppKeyRe = new(@"^[A-Z]?\d{0,2}[A-Z]?$");
 
@@ -147,7 +163,7 @@ public static partial class ProcedureEndpoints
                 apps = o.Apps is { Count: > 0 } aps ? aps.Select(x => new { id = x.Id, key = x.Key, title = x.Title, kind = x.Kind, blocks = x.Blocks.Select(BlockJson) }) : null,
                 sections = p.Sections.Select(s => new
                 {
-                    id = SecId(s), ch = s.Ch ?? ChOf(s.Key), title = s.Title, init = s.Init ?? new(), fin = s.Fin ?? new(),
+                    id = SecId(s), ch = s.Ch ?? ChOf(s.Key), no = s.No.Length > 0 ? s.No : null, title = s.Title, init = s.Init ?? new(), fin = s.Fin ?? new(),
                     initLabel = s.InitLabel.Length > 0 ? s.InitLabel : null, finLabel = s.FinLabel.Length > 0 ? s.FinLabel : null,
                     notes = (s.Notes ?? new()).Select(NoteJson),
                     steps = p.Steps.Where(x => x.Section == s.Key).Select(x => new
@@ -162,6 +178,7 @@ public static partial class ProcedureEndpoints
                         files = (x.Files ?? new()).Select(FileJson), links = x.Links ?? new(),
                         flag = x.Flag.Length > 0 ? x.Flag : null, @checked = x.Flag.Length == 0 && x.Checked.Length > 0 ? x.Checked : null, pid = x.Pid,
                         saved = x.Saved.Length > 0 ? x.Saved : null, savedName = x.Saved.Length > 0 ? x.SavedName : null,
+                        no = x.No.Length > 0 ? x.No : null, head = x.Head.Length > 0 ? x.Head : null, lineup = LineupJson(x.Lineup),
                     }),
                 }),
             };
@@ -181,8 +198,8 @@ public static partial class ProcedureEndpoints
                     x.Reading == null ? null : new EdReadingB(x.Reading.Label, x.Reading.Unit, x.Reading.NoMin ? null : x.Reading.Min, x.Reading.NoMax ? null : x.Reading.Max),
                     x.Photo, x.Note, x.HoldPoint, x.Verify, x.Free ? "none" : x.After.Length > 0 && idOfRef.TryGetValue(x.After, out var a) ? a : "prev",
                     x.Table?.Select(r => r.ToArray()).ToArray(), (x.Pics ?? new()).Select(pc => new EdPicB(F(pc.File), pc.Cap)).ToArray(),
-                    (x.Files ?? new()).Select(F).ToArray(), (x.Links ?? new()).ToArray(), x.Flag, x.Pid, null, x.Saved)).ToArray(),
-                (s.Notes ?? new()).Select(n => new EdNoteB(n.K, n.T, n.Span, n.Id, null, n.Covers?.ToArray())).ToArray(), s.InitLabel, s.FinLabel)).ToArray());
+                    (x.Files ?? new()).Select(F).ToArray(), (x.Links ?? new()).ToArray(), x.Flag, x.Pid, null, x.Saved, x.No, x.Head, LineupEd(x.Lineup))).ToArray(),
+                (s.Notes ?? new()).Select(n => new EdNoteB(n.K, n.T, n.Span, n.Id, null, n.Covers?.ToArray())).ToArray(), s.InitLabel, s.FinLabel, s.No)).ToArray());
     }
 
     /// <summary>the files a draft already has, by id</summary>
@@ -248,7 +265,7 @@ public static partial class ProcedureEndpoints
             var sn = (s.Notes ?? Array.Empty<EdNoteB>()).Where(z => z != null && z.RvDel != true).Take(MaxNotes)
                 .Select(z => new ProcNoteDoc { K = NoteKinds.Contains(z.K) ? z.K! : "note", T = Clean(z.T, MaxText), Id = Uid(z.Id, "n"), Covers = z.Covers is { Length: > 0 } cv ? cv.Select(c => Clean(c, 60)).Where(c => c.Length > 0).Distinct().Take(MaxSections).ToList() : null })
                 .Where(z => z.T.Length > 0).ToList();
-            secs.Add(new ProcSectionDoc { Id = Uid(s.Id, "s"), Ch = ch, Key = key, Title = Clean(s.Title, 200), Init = Ls(s.Init, 1000), Fin = Ls(s.Fin, 1000),
+            secs.Add(new ProcSectionDoc { Id = Uid(s.Id, "s"), Ch = ch, Key = key, No = Clean(s.No, 24), Title = Clean(s.Title, 200), Init = Ls(s.Init, 1000), Fin = Ls(s.Fin, 1000),
                 InitLabel = SteadyLabel(s.InitLabel), FinLabel = SteadyLabel(s.FinLabel), Notes = sn.Count > 0 ? sn : null });
             var n = 0;
             foreach (var x in s.Steps ?? Array.Empty<EdStepB>())
@@ -261,7 +278,7 @@ public static partial class ProcedureEndpoints
                 if (x.Reading is { } nr)
                 {
                     double? lo = nr.Min is { } a && double.IsFinite(a) ? a : null, hi = nr.Max is { } b && double.IsFinite(b) ? b : null;
-                    if (lo > hi) return Fail($"Step {r}: the lowest limit is above the highest.");
+                    if (lo > hi) return Fail($"Step {(Clean(x.No, 24) is { Length: > 0 } own ? own : r)}: the lowest limit is above the highest.");
                     rd = new ProcReadingDoc { Label = Clean(nr.Label, 80), Unit = Clean(nr.Unit, 20), Min = lo ?? 0, Max = hi ?? 0, NoMin = lo == null, NoMax = hi == null };
                 }
                 // a note keeps its id (a new one gets one); a note marked deleted in a review copy is never saved
@@ -290,6 +307,7 @@ public static partial class ProcedureEndpoints
                     Links = (x.Links ?? Array.Empty<string>()).Select(z => Clean(z, 2000)).Where(z => z.Length == 0 || !SchemeRe.IsMatch(z) || z.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || z.StartsWith("https://", StringComparison.OrdinalIgnoreCase)).Take(MaxLinks).ToList(),
                     // the saved step it came from: kept with its name; a new link is named from the library when the editor saves
                     Saved = IdRe.IsMatch(Clean(x.Saved, 60)) ? Clean(x.Saved, 60) : "",
+                    No = Clean(x.No, 24), Head = Clean(x.Head, 1000), Lineup = Lineup(x.Lineup),
                 };
                 st.SavedName = was != null && st.Saved.Length > 0 && was.Saved == st.Saved ? was.SavedName : "";
                 steps.Add(st); refOf[sid] = r; starts.Add((st, Clean(x.Starts, 60)));
@@ -339,8 +357,8 @@ public static partial class ProcedureEndpoints
         if (req.Version != p.Version) return Conflict("The draft changed since you previewed it. Preview it again, then send it.");
         if (p.Steps.Count == 0) return Bad("Add at least one step before you send it.");
         // an imported draft goes for review only once every step the import flagged is checked against the document (brief 9.4av)
-        if (p.Steps.FirstOrDefault(s => s.Flag.Length > 0) is { } fl) return Bad($"Step {fl.Ref} still needs checking against the original document.");
-        if (p.Steps.FirstOrDefault(s => s.Text.Trim().Length == 0) is { } empty) return Bad($"Step {empty.Ref} has no wording yet.");
+        if (p.Steps.FirstOrDefault(s => s.Flag.Length > 0) is { } fl) return Bad($"Step {(fl.No.Length > 0 ? fl.No : fl.Ref)} still needs checking against the original document.");
+        if (p.Steps.FirstOrDefault(s => s.Text.Trim().Length == 0) is { } empty) return Bad($"Step {(empty.No.Length > 0 ? empty.No : empty.Ref)} has no wording yet.");
         if (p.Sections.FirstOrDefault(s => !p.Steps.Any(x => x.Section == s.Key)) is { } bare) return Bad($"Section {bare.Key} has no steps.");
         var o = p.Overview ?? new ProcOverviewDoc();
         var miss = new List<string>();

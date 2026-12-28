@@ -25,6 +25,9 @@ public static partial class ProcedureEndpoints
     public record SignBody(string? Cid, string? RunId, double? Value, CommentBody? Comment);
     public record ActBody(string? Cid, string? RunId, string? Reason, string? To, string? Note, System.Text.Json.JsonElement? Value, bool? Ok, CommentBody? Comment);
     public record CidBody(string? Cid, string? RunId);
+    /// <summary>a line-up item (9.4az): I is its place in the list; Act ok | no | found | note | set | accept | undo</summary>
+    private static string Or(string a, string b) => a.Length > 0 ? a : b;
+    public record LuBody(string? Cid, string? RunId, int? I, string? Act, string? Found, string? Note);
     public record TagBody(string[]? Roles, string? Pos);
     public record NewReading(string? Label, string? Unit, double? Min, double? Max);
     public record NewStep(string? Ref, string? Section, string? Text, string? Role, string? Caution, NewReading? Reading, bool? Photo, bool? Note, bool? Verify,
@@ -196,6 +199,7 @@ public static partial class ProcedureEndpoints
         reading = s.Reading == null ? null : new { label = s.Reading.Label, unit = s.Reading.Unit, min = s.Reading.Min, max = s.Reading.Max },
         photo = s.Photo, note = s.Note, verify = s.Verify, holdPoint = s.HoldPoint, free = s.Free,
         after = s.After.Length > 0 ? s.After : null, pid = s.Pid, flag = s.Flag.Length > 0 ? s.Flag : null,
+        no = s.No.Length > 0 ? s.No : null, head = s.Head.Length > 0 ? s.Head : null, lineup = LineupJson(s.Lineup),
     };
 
     private static object Comment(ProcCommentDoc x, Ctx c) => new
@@ -237,7 +241,7 @@ public static partial class ProcedureEndpoints
             proc = new
             {
                 id = p.Id, code = p.Code, title = p.Title, rev = p.Rev, type = p.Type, status = p.Status, signedPdf = p.SignedPdf.Length > 0, route = p.Route,
-                overviewNum = p.OverviewNum, num, sections = p.Sections.Select(x => new { key = x.Key, title = x.Title, id = SecId(x),
+                overviewNum = p.OverviewNum, num, sections = p.Sections.Select(x => new { key = x.Key, title = x.Title, id = SecId(x), no = x.No.Length > 0 ? x.No : null,
                     notes = (x.Notes ?? new()).Select(NoteJson), initLabel = x.InitLabel.Length > 0 ? x.InitLabel : null, finLabel = x.FinLabel.Length > 0 ? x.FinLabel : null }), steps = p.Steps.Select(Step),
                 overview = p.Overview == null ? null : new
                 {
@@ -266,6 +270,12 @@ public static partial class ProcedureEndpoints
                     late = x.Late,
                 }),
                 comments = comments.GroupBy(x => x.Ref).ToDictionary(g => g.Key, g => g.Select(x => Comment(x, c))),
+                lu = r.Lu.GroupBy(x => x.Ref).ToDictionary(g => g.Key, g => g.ToDictionary(x => x.I.ToString(System.Globalization.CultureInfo.InvariantCulture), x => (object)new
+                {
+                    ok = x.Ok, res = x.Res.Length > 0 ? x.Res : null,
+                    // what it was found as shows only while it is being sorted out; after, it is in the run record only
+                    found = !x.Ok && x.Res.Length == 0 && x.Found.Length > 0 ? x.Found : null, note = !x.Ok && x.Note.Length > 0 ? x.Note : null,
+                })),
                 paused = r.Paused == null ? null : new { reason = r.Paused.Reason, by = Person(r.Paused.By), at = Utc(r.Paused.At) },
                 devs = r.Devs.ToDictionary(x => x.Ref, x => (object)new
                 {
@@ -580,6 +590,15 @@ public static partial class ProcedureEndpoints
                     values.Add(new[] { rd.Label, $"{Num(v)} {rd.Unit} (limit {Num(rd.Min)} to {Num(rd.Max)})" });
                     if (outOf) values.Add(new[] { "Deviation", $"Accepted by {dv!.AnsweredBy?.Name}, shift lead · {Hhmm(dv.AnsweredAt)}" });
                 }
+                if (s.Lineup is { Rows.Count: > 0 } lu)
+                {
+                    var mine = r.Lu.Where(x => x.Ref == reff).ToList();
+                    if (mine.Any(x => !x.Ok && x.Res.Length == 0)) return Conflict("Sort out the items not as required first.");
+                    if (Enumerable.Range(0, lu.Rows.Count).Any(i => !mine.Any(x => x.I == i))) return Conflict("Check every item first.");
+                    var bad = mine.Where(x => !x.Ok).OrderBy(x => x.I).ToList();
+                    values.Add(new[] { "Line-up", $"{lu.Rows.Count - bad.Count} of {lu.Rows.Count} as required" });
+                    foreach (var x in bad) values.Add(new[] { $"{x.N} {x.Tag}".Trim(), x.Res == "set" ? $"found {Or(x.Found, "not as required")}, set to {x.Req}" : $"found {Or(x.Found, "not as required")}, accepted as found: {x.Note}" });
+                }
                 var (box, err) = await BoxAsync(db, c, p, r, reff, req.Comment); if (err != null) return err;
                 if (s.Photo || s.Note)
                 {
@@ -608,6 +627,58 @@ public static partial class ProcedureEndpoints
                 if (r.Steps.Any(x => x.Ref != reff && x.At != null && x.At > st.At)) return Task.FromResult<IResult?>(Conflict($"Another step has been signed off since {reff}, so it can't be undone here."));
                 r.Steps.Remove(st);
                 ch.Log.Add(("undo", reff, ""));
+                return Task.FromResult<IResult?>(null);
+            });
+        });
+
+        /* ---- line-up items (9.4az): each checked on its own before the line-up is confirmed ---- */
+
+        g.MapPost("/{id}/steps/{reff}/lineup", async (string ws, string id, string reff, LuBody req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
+            var p = await ProcAsync(db, c, id); if (p == null || p.Status != "approved") return Gone();
+            var s = p.Steps.FirstOrDefault(x => x.Ref == reff); if (s?.Lineup is not { } lu) return Gone("That line-up isn't in this run.");
+            if (req.I is not { } i || i < 0 || i >= lu.Rows.Count) return Gone("That item isn't in this line-up.");
+            var row = lu.Rows[i]; var lab = $"{(row.Tag.Length > 0 ? row.Tag : row.N)}";
+            return await ChangeRunAsync(db, c, p, req.RunId, req.Cid, (r, ch) =>
+            {
+                if (!Assigned(c, r, s)) return Task.FromResult<IResult?>(No($"Only {Assignee(r, s)?.Name ?? "the assigned operator"} can check this line-up."));
+                if (r.State != "running") return Task.FromResult<IResult?>(Conflict($"The run is {r.State.Replace('_', ' ')}. Items can be checked once it is running."));
+                if (StateOf(r, reff) is { } st) return Task.FromResult<IResult?>(Conflict(st.Status == "on_hold" ? $"{reff} is on hold." : "The line-up is already confirmed. Reopen the step to change it."));
+                var it = r.Lu.FirstOrDefault(x => x.Ref == reff && x.I == i);
+                var now = DateTime.UtcNow;
+                switch (req.Act)
+                {
+                    case "ok" or "no":
+                        if (it != null) return Task.FromResult<IResult?>(Conflict($"{lab} is already checked."));
+                        r.Lu.Add(new ProcLuItemDoc { Ref = reff, I = i, N = row.N, Tag = row.Tag, Req = row.Req, Ok = req.Act == "ok", By = c.Me, At = now });
+                        if (req.Act == "no")
+                        {
+                            // the panel operator is told straight away: a note on the step everyone on the run sees (notifications: 9.4aw)
+                            ch.Comments.Add(NewComment(c, p, r, reff, $"{lab} not as required (required {Or(row.Req, "as listed")})", new(), null, sys: "lu_not"));
+                            ch.Log.Add(("lu_not", reff, $"{row.N} {row.Tag}".Trim()));
+                        }
+                        else ch.Log.Add(("lu_ok", reff, $"{row.N} {row.Tag}".Trim()));
+                        break;
+                    case "found" or "note":
+                        if (it == null || it.Ok || it.Res.Length > 0) return Task.FromResult<IResult?>(Conflict($"{lab} isn't waiting to be sorted out."));
+                        if (req.Act == "found") it.Found = Clean(req.Found, 40); else it.Note = Clean(req.Note, 500);
+                        break;
+                    case "set" or "accept":
+                        if (it == null || it.Ok || it.Res.Length > 0) return Task.FromResult<IResult?>(Conflict($"{lab} isn't waiting to be sorted out."));
+                        if (req.Found != null) it.Found = Clean(req.Found, 40);
+                        if (req.Note != null) it.Note = Clean(req.Note, 500);
+                        if (req.Act == "accept" && it.Note.Length == 0) return Task.FromResult<IResult?>(Bad("Write the reason for accepting it as found."));
+                        it.Res = req.Act == "set" ? "set" : "accepted"; it.ResAt = now;
+                        if (it.Res == "accepted") ch.Comments.Add(NewComment(c, p, r, reff, $"{lab} accepted as found{(it.Found.Length > 0 ? $" ({it.Found})" : "")}: {it.Note}", new(), null, sys: "lu_accepted"));
+                        ch.Log.Add((it.Res == "set" ? "lu_set" : "lu_accept", reff, $"{row.N} {row.Tag}: found {Or(it.Found, "?")}{(it.Res == "set" ? $", set to {row.Req}" : $", {it.Note}")}"));
+                        break;
+                    case "undo":
+                        if (it == null) return Task.FromResult<IResult?>(Conflict($"{lab} isn't checked."));
+                        r.Lu.Remove(it); ch.Log.Add(("lu_undo", reff, $"{row.N} {row.Tag}".Trim()));
+                        break;
+                    default: return Task.FromResult<IResult?>(Bad("That isn't something you can do to a line-up item."));
+                }
                 return Task.FromResult<IResult?>(null);
             });
         });

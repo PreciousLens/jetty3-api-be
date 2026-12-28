@@ -84,6 +84,31 @@ public class ProcStepDoc
     /// <summary>the saved step it was made from (brief 9.4: "Saved step · name"); "" = a step of its own</summary>
     [BsonElement("saved"), BsonIgnoreIfDefault] public string Saved { get; set; } = "";
     [BsonElement("savedName"), BsonIgnoreIfDefault] public string SavedName { get; set; } = "";
+
+    // ---- kept from an imported document (brief 9.4av, 9.4az) ----
+    /// <summary>the document's own number ("A.1.3"), shown in place of the worked-out one; Ref stays the decimal key runs use</summary>
+    [BsonElement("no"), BsonIgnoreIfDefault] public string No { get; set; } = "";
+    /// <summary>headings the document has just above this step ("3.1.3 Manual Valves"), as written, one per line</summary>
+    [BsonElement("head"), BsonIgnoreIfDefault] public string Head { get; set; } = "";
+    /// <summary>a line-up check: the items checked one by one when the procedure runs</summary>
+    [BsonElement("lineup"), BsonIgnoreIfNull] public ProcLineupDoc? Lineup { get; set; }
+}
+
+/// <summary>A line-up check (9.4az). Kind: Manual valves, Control valves, Spades and blinds, Relief valves, Other.</summary>
+public class ProcLineupDoc
+{
+    [BsonElement("kind")] public string Kind { get; set; } = "Other";
+    [BsonElement("rows")] public List<ProcLineupRowDoc> Rows { get; set; } = new();
+}
+
+/// <summary>One item: its own number (A.0.18, or the step's number and a letter), tag, description, PEFS drawing and the required position or setting</summary>
+public class ProcLineupRowDoc
+{
+    [BsonElement("n"), BsonIgnoreIfDefault] public string N { get; set; } = "";
+    [BsonElement("tag"), BsonIgnoreIfDefault] public string Tag { get; set; } = "";
+    [BsonElement("desc"), BsonIgnoreIfDefault] public string Desc { get; set; } = "";
+    [BsonElement("pefs"), BsonIgnoreIfDefault] public string Pefs { get; set; } = "";
+    [BsonElement("req"), BsonIgnoreIfDefault] public string Req { get; set; } = "";
 }
 
 public class ProcSectionDoc
@@ -102,6 +127,8 @@ public class ProcSectionDoc
     [BsonElement("finLabel"), BsonIgnoreIfDefault] public string FinLabel { get; set; } = "";
     /// <summary>notes, cautions and warnings for the whole section, shown above its steps (9.4aq)</summary>
     [BsonElement("notes"), BsonIgnoreIfNull] public List<ProcNoteDoc>? Notes { get; set; }
+    /// <summary>the document's own number ("A.1"), shown in place of the worked-out one</summary>
+    [BsonElement("no"), BsonIgnoreIfDefault] public string No { get; set; } = "";
 }
 
 public class ProcHazardDoc
@@ -545,6 +572,25 @@ public class ProcHoldDoc
 }
 
 /// <summary>What has happened to a step in a run: done, signed (waiting for its independent check) or on hold.</summary>
+/// <summary>One line-up item in a run (9.4az): ticked as required, or found otherwise and then set right ("set") or
+/// accepted as found with a reason ("accepted"). Who and when are kept here only; the run screen shows just the tick.</summary>
+public class ProcLuItemDoc
+{
+    [BsonElement("ref")] public string Ref { get; set; } = "";
+    /// <summary>the item's place in the step's list, and its number and tag as they were (for the record)</summary>
+    [BsonElement("i")] public int I { get; set; }
+    [BsonElement("n"), BsonIgnoreIfDefault] public string N { get; set; } = "";
+    [BsonElement("tag"), BsonIgnoreIfDefault] public string Tag { get; set; } = "";
+    [BsonElement("req"), BsonIgnoreIfDefault] public string Req { get; set; } = "";
+    [BsonElement("ok")] public bool Ok { get; set; }
+    [BsonElement("found"), BsonIgnoreIfDefault] public string Found { get; set; } = "";
+    [BsonElement("note"), BsonIgnoreIfDefault] public string Note { get; set; } = "";
+    [BsonElement("res"), BsonIgnoreIfDefault] public string Res { get; set; } = "";
+    [BsonElement("by")] public ProcPersonDoc By { get; set; } = new();
+    [BsonElement("at")] public DateTime At { get; set; }
+    [BsonElement("resAt")] public DateTime? ResAt { get; set; }
+}
+
 public class ProcStepState
 {
     [BsonElement("ref")] public string Ref { get; set; } = "";
@@ -609,6 +655,8 @@ public class ProcRun
     /// <summary>by step role: panel, field, super, and lead (the shift lead, who answers deviations and checks)</summary>
     [BsonElement("crew")] public Dictionary<string, ProcPersonDoc> Crew { get; set; } = new();
     [BsonElement("steps")] public List<ProcStepState> Steps { get; set; } = new();
+    /// <summary>line-up items checked so far (9.4az), one per item of a line-up step; kept after the step is confirmed</summary>
+    [BsonElement("lu")] public List<ProcLuItemDoc> Lu { get; set; } = new();
     [BsonElement("paused"), BsonIgnoreIfNull] public ProcPauseDoc? Paused { get; set; }
     [BsonElement("devs")] public List<ProcDeviationDoc> Devs { get; set; } = new();
     [BsonElement("handovers")] public List<ProcHandoverDoc> Handovers { get; set; } = new();

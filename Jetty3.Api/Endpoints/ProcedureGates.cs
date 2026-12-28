@@ -82,8 +82,8 @@ public static partial class ProcedureEndpoints
                 if (req.Version is { } v && v != p.Version) return Conflict("The procedure changed since you opened it. Reload it and try again.");
                 {
                     if (p.Steps.Count == 0) return Bad("The procedure has no steps.");
-                    if (p.Steps.FirstOrDefault(s => s.Flag.Length > 0) is { } fl) return Bad($"Step {fl.Ref} still needs checking against the signed document.");
-                    if (p.Steps.FirstOrDefault(s => s.Text.Trim().Length == 0) is { } empty) return Bad($"Step {empty.Ref} has no wording yet.");
+                    if (p.Steps.FirstOrDefault(s => s.Flag.Length > 0) is { } fl) return Bad($"Step {(fl.No.Length > 0 ? fl.No : fl.Ref)} still needs checking against the signed document.");
+                    if (p.Steps.FirstOrDefault(s => s.Text.Trim().Length == 0) is { } empty) return Bad($"Step {(empty.No.Length > 0 ? empty.No : empty.Ref)} has no wording yet.");
                     if (req.Checked != true) return Bad("Tick that you checked every step against the signed document.");
                     var need = CheckersFor(rules, p.Type);
                     var names = (req.Checkers ?? Array.Empty<string>()).Where(x => x != null).Select(x => x.Trim()).Where(x => x.Length > 0).ToList();

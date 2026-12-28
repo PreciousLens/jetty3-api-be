@@ -19,7 +19,7 @@ public static partial class ProcedureEndpoints
     public record TrackItemB(string? Kind, string? On, string? Field, JsonElement? Value, string? Label, string? After, string? Sec, JsonElement? Prev = null);
 
     private static readonly JsonSerializerOptions Js = new(JsonSerializerDefaults.Web);
-    private static readonly string[] StepFields = { "text", "info", "notes", "reading", "holdPoint", "photo", "comment", "roles", "starts", "pics", "files", "links", "table" };
+    private static readonly string[] StepFields = { "text", "info", "notes", "reading", "holdPoint", "photo", "comment", "roles", "starts", "pics", "files", "links", "table", "lineup" };
     private static readonly string[] SecFields = { "title", "init", "fin" };
     private static readonly string[] OvFields = { "summary", "purpose", "start", "end", "prereq", "haz", "refs" };
     private const int MaxCopyChars = 2_000_000, MaxItems = 400, MaxValueChars = 200_000;
@@ -97,7 +97,7 @@ public static partial class ProcedureEndpoints
         {
             "text" => J(x.Text), "info" => J(x.Info ?? ""), "notes" => J(x.Notes), "reading" => J(x.Reading), "holdPoint" => J(x.HoldPoint == true),
             "photo" => J(x.Photo == true), "comment" => J(x.Comment == true), "roles" => J(new { roles = x.Roles, other = x.Other ?? "" }), "starts" => J(x.Starts),
-            "pics" => J(x.Pics), "files" => J(x.Files), "links" => J(x.Links), "table" => J(x.Table), _ => "null",
+            "pics" => J(x.Pics), "files" => J(x.Files), "links" => J(x.Links), "table" => J(x.Table), "lineup" => J(x.Lineup), _ => "null",
         };
     }
 
@@ -145,6 +145,7 @@ public static partial class ProcedureEndpoints
                 case "files": x = x with { Files = V<EdFileB[]>() }; break;
                 case "links": x = x with { Links = V<string[]>() }; break;
                 case "table": x = x with { Table = V<string[][]>() }; break;
+                case "lineup": x = x with { Lineup = V<EdLineupB>() }; break;
                 default: return (null, "That isn't a change that can be made.");
             }
             steps[ix] = x; secs[si] = secs[si] with { Steps = steps };

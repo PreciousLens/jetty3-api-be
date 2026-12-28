@@ -1,3 +1,4 @@
+using System.Globalization;
 using Jetty3.Api.Data;
 using Jetty3.Api.Services;
 using MongoDB.Driver;
@@ -155,6 +156,7 @@ public static partial class ProcedureEndpoints
         {
             var p = await ProcAsync(db, c, id); if (p == null) return Gone();
             var now = DateTime.UtcNow; string? log = null, logRef = "", logDetail = "";
+            var after = new List<Func<Task>>(); // notices to make once it is saved (9.4aw)
             // every acceptance and rejection on its own line in the audit trail (9.4ar), automatic ones included
             var decided = new List<(string Act, ProcSugDoc G)>();
             var docChanged = false; List<ProcSectionDoc>? secs = null; List<ProcStepDoc>? steps = null; ProcOverviewDoc? ov = null;
@@ -326,6 +328,8 @@ public static partial class ProcedureEndpoints
                     else kind = "";
                     p.Threads.Add(new ProcThreadDoc { Id = "t" + Guid.NewGuid().ToString("N")[..12], Cid = cid, Step = stepId, Kind = kind, Ref = r, By = me, At = now, Text = text });
                     log = "comment"; logRef = r;
+                    var named = ProcNoticeRules.Mentioned(text, NoticePeople(p));
+                    if (named.Count > 0) after.Add(() => NotifyAsync(db, access, p, "mention", me, named, stage: "review", step: stepId, reff: r, extra: new() { ["quote"] = ProcNoticeRules.Quote(text) }));
                     break;
                 }
                 case "reply":
@@ -343,6 +347,13 @@ public static partial class ProcedureEndpoints
                         if (reps.Count >= MaxReplies) return Bad("There are too many replies here.");
                         reps.Add(new ProcReplyDoc { Cid = cid, By = me, At = now, Text = text }); log = "reply";
                         logRef = p.Threads.FirstOrDefault(x => x.Id == rid)?.Ref ?? p.Sugs.FirstOrDefault(x => x.Id == rid)?.Ref ?? "";
+                        // the writer of the change or comment is told; anyone named with @ too
+                        var th = p.Threads.FirstOrDefault(x => x.Id == rid); var sg = th == null ? p.Sugs.FirstOrDefault(x => x.Id == rid) : null;
+                        var writer = th?.By.Email ?? sg?.By.Email ?? ""; var at = th?.Step ?? sg?.Step ?? ""; var rr = logRef;
+                        var quote = ProcNoticeRules.Quote(text);
+                        var named = ProcNoticeRules.Mentioned(text, NoticePeople(p)).Where(e => !Same(e, writer)).ToList();
+                        after.Add(() => NotifyAsync(db, access, p, "reply", me, new[] { writer }, stage: "review", step: at, reff: rr, extra: new() { ["quote"] = quote, ["on"] = th != null ? "comment" : "change" }));
+                        if (named.Count > 0) after.Add(() => NotifyAsync(db, access, p, "mention", me, named, stage: "review", step: at, reff: rr, extra: new() { ["quote"] = quote }));
                     }
                     else
                     {
@@ -407,6 +418,10 @@ public static partial class ProcedureEndpoints
                         logDetail = $"{made.Count} suggestion{(made.Count == 1 ? "" : "s")}";
                     }
                     p.RevDone.Add(c.Email); log = "finish_review"; dropCopy = true;
+                    var nChanges = p.Sugs.Count(x => Same(x.By.Email, c.Email) && x.St != "withdrawn"); var nComments = p.Threads.Count(x => Same(x.By.Email, c.Email));
+                    after.Add(() => NotifyAsync(db, access, p, "reviewer_done", me, stage: "review",
+                        extra: new() { ["changes"] = nChanges.ToString(CultureInfo.InvariantCulture), ["comments"] = nComments.ToString(CultureInfo.InvariantCulture) }));
+                    after.Add(() => p.Status == "resolving" ? NotifyAsync(db, access, p, "all_done", null, stage: "resolve") : Task.CompletedTask);
                     p.Agrees.RemoveAll(a => a.Sug.Length == 0 && Same(a.Of, c.Email)); // changes they undid before finishing
                     break;
                 }
@@ -425,6 +440,7 @@ public static partial class ProcedureEndpoints
                     }
                     if (p.Approvers.Count == 0) return Bad("Add an approver first.");
                     p.Status = "awaiting_approval"; p.StatusAt = now; p.Approver = p.Approvers[0]; p.Approvals = new(); p.ApproveDue = AddWorkDays(now, Math.Clamp(p.ApproveDays, 1, 60)); log = "to_approval"; logDetail = string.Join(", ", p.Approvers.Select(a => a.Name));
+                    after.Add(() => NotifyAsync(db, access, p, "to_approval", me, stage: "approve", extra: DueOf(p.ApproveDue, now)));
                     break;
                 }
                 default: return Bad("Unknown action.");
@@ -453,6 +469,7 @@ public static partial class ProcedureEndpoints
                 foreach (var (da, dg) in decided)
                     await access.AuditAsync(http.User, ws, "proc." + da, $"{p.Id}: {p.Title} · {(dg.Ref is { Length: > 0 } rf ? rf : dg.Kind)} · {dg.Type}{(dg.Field is { Length: > 0 } fld ? " " + fld : "")} suggested by {dg.By?.Name}{(dg.Why is { Length: > 0 } dw ? " · " + dw : "")}");
             else if (act is "finish" or "to_approval" or "reopen") await access.AuditAsync(http.User, ws, "proc." + act, $"{p.Id}: {p.Title}");
+            foreach (var a in after) await a();
             return Results.Ok(ReviewJson(c, p, await CopiesAsync(db, p), skipped));
         }
         return Conflict("Others are working on it right now. Try again.");

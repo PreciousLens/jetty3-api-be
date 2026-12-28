@@ -91,6 +91,7 @@ public static partial class ProcedureEndpoints
                 // the switch is kept as it was when an older page doesn't send it; it can only be switched on where the server has the key
                 Tech = req.Tech == null ? old.Tech : req.Tech.Value && (tech.Available || old.Tech),
                 MinorApprovers = req.MinorApprovers == null ? old.MinorApprovers : Math.Clamp(req.MinorApprovers.Value, 1, 3),
+                Notices = old.Notices, // the notification channels are set on their own screen (ProcedureNotices.cs)
             };
             var what = RulesDiff(old, nu);
             if (what.Count == 0) return Results.Ok(RulesJson(c, old, tech));

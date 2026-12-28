@@ -98,6 +98,7 @@ ITechReviewer? techReviewer = !string.IsNullOrWhiteSpace(techKey)
 builder.Services.AddSingleton(new TechHost(techReviewer));
 builder.Services.AddHostedService<FollowUpWorker>();
 builder.Services.AddHostedService<ChangeNotifyWorker>();
+builder.Services.AddHostedService<Jetty3.Api.Endpoints.ProcNoticeWorker>(); // procedure reminders: due soon and overdue (in-app only)
 builder.Services.AddDataProtection().SetApplicationName("Jetty3.Api");
 
 builder.Services.AddRateLimiter(o =>

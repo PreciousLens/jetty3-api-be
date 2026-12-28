@@ -66,9 +66,13 @@ public static partial class ProcedureEndpoints
             var res = await db.Procedures.UpdateOneAsync(filter, up);
             if (res.MatchedCount == 0) continue; // someone else acted at the same moment: read again and retry
             p.Version = ver + 1;
-            await SupersedeOlderAsync(db, p, now);
+            var olds = await SupersedeOlderAsync(db, p, now);
             await LogAsync(db, c, p, "", act == "approve" ? (p.Status == "approved" ? "approved" : "approve") : "send_back", "", Clean(req.Cid, 100), detail);
             await access.AuditAsync(http.User, ws, "proc." + act, $"{p.Id}: {p.Title}");
+            // 9.4aw: approved (owner and reviewers) and live (everyone who ran the older revision), the next approver's turn, or sent back
+            if (act != "approve") await NotifyAsync(db, access, p, "returned", me, stage: "resolve", extra: new() { ["quote"] = ProcNoticeRules.Quote(detail) });
+            else if (p.Status == "approved") { await NotifyAsync(db, access, p, "approved", me, stage: "view"); await LiveNoticeAsync(db, access, p, olds, me); }
+            else await NotifyAsync(db, access, p, "to_approval", p.Author ?? me, stage: "approve", extra: DueOf(p.ApproveDue, now));
             return Results.Ok(ReviewJson(c, p, new()));
         }
         return Conflict("Others are working on it right now. Try again.");

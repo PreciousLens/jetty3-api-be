@@ -38,18 +38,20 @@ public static partial class ProcedureEndpoints
     };
 
     /// <summary>live now: the approved procedure it revises, and any older approved procedure with the same document number, are superseded by it</summary>
-    private static async Task SupersedeOlderAsync(MongoStore db, Procedure p, DateTime now)
+    /// <summary>the older approved revisions are superseded once a new one goes live; answers with them (for the "now live" notice)</summary>
+    private static async Task<List<Procedure>> SupersedeOlderAsync(MongoStore db, Procedure p, DateTime now)
     {
-        if (p.Status != "approved" || (p.Code.Length == 0 && p.RevOf.Length == 0)) return;
+        if (p.Status != "approved" || (p.Code.Length == 0 && p.RevOf.Length == 0)) return new();
         var F = Builders<Procedure>.Filter;
         var which = p.Code.Length > 0 ? F.Eq(x => x.Code, p.Code) : F.Eq(x => x.Id, p.RevOf);
         if (p.Code.Length > 0 && p.RevOf.Length > 0) which |= F.Eq(x => x.Id, p.RevOf);
         var old = await db.Procedures.Find(F.Eq(x => x.WorkspaceId, p.WorkspaceId) & which & F.Ne(x => x.Id, p.Id) & F.Eq(x => x.Status, "approved") & F.Eq(x => x.Deleted, false)).ToListAsync();
         foreach (var o in old)
             await db.Procedures.UpdateOneAsync(x => x.Id == o.Id && x.Status == "approved", Builders<Procedure>.Update.Set(x => x.Status, "superseded").Set(x => x.StatusAt, now));
-        if (old.Count == 0) return;
+        if (old.Count == 0) return old;
         p.PrevRev = old.OrderByDescending(o => o.StatusAt).First().Rev;
         await db.Procedures.UpdateOneAsync(x => x.Id == p.Id, Builders<Procedure>.Update.Set(x => x.PrevRev, p.PrevRev));
+        return old;
     }
 
     /// <summary>approved on the date written on the signed document; the next review counts from that date</summary>
@@ -145,9 +147,10 @@ public static partial class ProcedureEndpoints
                 continue; // another checker acted at the same moment: read again and retry
             }
             p.Version = ver + 1;
-            await SupersedeOlderAsync(db, p, now);
+            var olds = await SupersedeOlderAsync(db, p, now);
             await LogAsync(db, c, p, "", log, "", cid, detail);
             await access.AuditAsync(http.User, ws, "proc.gates." + act, $"{p.Id}: {p.Title}");
+            if (p.Status == "approved") await LiveNoticeAsync(db, access, p, olds, c.Me);
             return Results.Ok(GateAns(c, p));
         }
         return Conflict("Others are working on it right now. Try again.");

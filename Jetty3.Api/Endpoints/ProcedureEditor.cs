@@ -411,6 +411,8 @@ public static partial class ProcedureEndpoints
             if (mres.MatchedCount == 0) return Conflict("The draft changed since you previewed it. Preview it again, then send it.");
             await LogAsync(db, c, p, "", "to_approval", cid: cid, detail: "Minor revision: " + string.Join(", ", ap.Select(a => a.Name)));
             await access.AuditAsync(http.User, ws, "proc.send", $"{p.Id}: {p.Title} (minor revision, for approval)");
+            p.Status = "awaiting_approval"; p.Approvers = ap; p.Approver = ap[0]; p.ApproveDue = AddWorkDays(at, adays);
+            await NotifyAsync(db, access, p, "to_approval", c.Me, stage: "approve", extra: DueOf(p.ApproveDue, at));
             return Results.Ok(new { status = "awaiting_approval" });
         }
         if (rv.Count == 0 || ap.Count == 0) return Bad("Add at least one reviewer and one approver.");
@@ -427,6 +429,8 @@ public static partial class ProcedureEndpoints
         if (res.MatchedCount == 0) return Conflict("The draft changed since you previewed it. Preview it again, then send it.");
         await LogAsync(db, c, p, "", "send", cid: cid, detail: string.Join(", ", rv.Select(r => r.Name)));
         await access.AuditAsync(http.User, ws, "proc.send", $"{p.Id}: {p.Title}");
+        p.Status = "in_review"; p.Reviewers = rv; p.Approvers = ap; p.ReviewDue = AddWorkDays(now, rd); p.RevDone = new();
+        await NotifyAsync(db, access, p, "review_asked", c.Me, stage: "review", extra: DueOf(p.ReviewDue, now));
         return Results.Ok(new { status = "in_review" });
     }
 }

@@ -329,6 +329,8 @@ public static partial class ProcedureEndpoints
     {
         public List<ProcCommentDoc> Comments { get; } = new();
         public List<(string Verb, string Ref, string Detail)> Log { get; } = new();
+        /// <summary>notices to make once the run is saved</summary>
+        public List<Func<Task>> After { get; } = new();
     }
 
     /// <summary>Reads the run, lets the action check and change it, and saves it only if nobody changed it in between
@@ -358,6 +360,7 @@ public static partial class ProcedureEndpoints
             if (res.ModifiedCount != 1) continue; // someone else changed the run: read it again
             if (ch.Comments.Count > 0) await db.ProcComments.InsertManyAsync(ch.Comments);
             foreach (var (verb, reff, detail) in ch.Log) await LogAsync(db, c, p, r.Id, verb, reff, cid, detail);
+            foreach (var after in ch.After) await after();
             return Results.Ok(await DetailAsync(db, c, p, r));
         }
         return Conflict("Someone else changed this run at the same moment. The page has been refreshed; try again.");
@@ -384,6 +387,8 @@ public static partial class ProcedureEndpoints
 
     public static void MapProcedureEndpoints(this IEndpointRouteBuilder app)
     {
+        // email and Teams notifications stay off unless the server is told otherwise (brief 9.4aw: not on live until NLNG IT approves)
+        NoticeChannels = app.ServiceProvider.GetRequiredService<IConfiguration>().GetValue("Notify:Channels", false);
         var g = app.MapGroup("/api/workspaces/{ws}/procedures").RequireAuthorization();
 
         // the list: everyone sees approved procedures; people who write, own, review or approve also see drafts and reviews
@@ -430,7 +435,7 @@ public static partial class ProcedureEndpoints
         });
 
         g.MapPost("", (string ws, NewBody req, MongoStore db, AccessService access, HttpContext http) => CreateAsync(ws, req, db, access, http));
-        MapEditor(g); MapReview(g); MapTrack(g); MapGates(g); MapLibrary(g); MapRules(g); MapRevise(g); MapTech(g); MapLayouts(g); // the draft editor: GET /{id}/edit, PUT /{id}/content, POST /{id}/send (ProcedureEditor.cs)
+        MapEditor(g); MapReview(g); MapTrack(g); MapGates(g); MapLibrary(g); MapRules(g); MapRevise(g); MapTech(g); MapLayouts(g); MapNotices(g); // the draft editor: GET /{id}/edit, PUT /{id}/content, POST /{id}/send (ProcedureEditor.cs)
 
         g.MapGet("/{id}", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
         {
@@ -657,6 +662,11 @@ public static partial class ProcedureEndpoints
                             // the panel operator is told straight away: a note on the step everyone on the run sees (notifications: 9.4aw)
                             ch.Comments.Add(NewComment(c, p, r, reff, $"{lab} not as required (required {Or(row.Req, "as listed")})", new(), null, sys: "lu_not"));
                             ch.Log.Add(("lu_not", reff, $"{row.N} {row.Tag}".Trim()));
+                            // and a notification to the panel operator straight away (9.4aw)
+                            var panelOp = r.Crew.GetValueOrDefault("panel")?.Email; var runId = r.Id;
+                            if (panelOp is { Length: > 0 })
+                                ch.After.Add(() => NotifyAsync(db, access, p, "lu_not", c.Me, new[] { panelOp }, stage: "run", step: reff, reff: reff, runId: runId,
+                                    extra: new() { ["item"] = lab, ["req"] = row.Req, ["sec"] = s.Section }));
                         }
                         else ch.Log.Add(("lu_ok", reff, $"{row.N} {row.Tag}".Trim()));
                         break;
@@ -1134,7 +1144,7 @@ public static partial class ProcedureEndpoints
         }
 
         var baseId = Slug(p.Code.Length > 0 ? p.Code : title); var id = baseId;
-        if (baseId is "people" or "files" or "new") id = baseId = "procedure-" + baseId; // ids that are also routes
+        if (baseId is "people" or "files" or "new" or "notices") id = baseId = "procedure-" + baseId; // ids that are also routes
         for (var i = 2; await db.Procedures.Find(x => x.Id == id).AnyAsync(); i++) id = $"{baseId}-{i}";
         p.Id = id;
         try { await db.Procedures.InsertOneAsync(p); }
@@ -1146,6 +1156,9 @@ public static partial class ProcedureEndpoints
         }
         await LogAsync(db, c, p, "", start == "import" ? "import" : start == "copy" ? "copy" : "create", detail: approved ? $"Approved Rev {p.Rev}" : "");
         await access.AuditAsync(http.User, ws, "proc.create", $"{p.Id}: {p.Title}");
+        if (start == "import") // "Import of … finished: 106 steps, 2 items to check" (9.4aw), to the importer
+            await NotifyAsync(db, access, p, "import_done", c.Me, new[] { c.Email }, stage: "edit",
+                extra: new() { ["steps"] = p.Steps.Count.ToString(CultureInfo.InvariantCulture), ["flags"] = p.Steps.Count(s => s.Flag.Length > 0).ToString(CultureInfo.InvariantCulture) });
         return Results.Ok(new { id = p.Id });
     }
 }

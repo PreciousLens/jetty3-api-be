@@ -390,6 +390,8 @@ public class ProcCheckRules
     /// <summary>the approval route for minor revisions (brief 9.4av 5): how many approvers one needs, 1 to 3 (0 = the default, 1).
     /// It is lighter than a full revision (no review round) but can never be turned off.</summary>
     [BsonElement("minorApprovers"), BsonIgnoreIfDefault] public int MinorApprovers { get; set; }
+    /// <summary>notifications (brief 9.4aw): per event, the company's email and Teams setting (missing = the default)</summary>
+    [BsonElement("notices"), BsonIgnoreIfNull] public Dictionary<string, ProcNoticeChanDoc>? Notices { get; set; }
     /// <summary>every change: who, when and what changed</summary>
     [BsonElement("log")] public List<ProcRulesLogDoc> Log { get; set; } = new();
 }
@@ -792,4 +794,62 @@ public class ProcLayoutStep
     [BsonElement("info")] public int Info { get; set; } = -1;
     [BsonElement("party")] public int Party { get; set; } = -1;
     [BsonElement("sign")] public int Sign { get; set; } = -1;
+}
+
+/// <summary>An in-app notification (brief 9.4aw): made on the server only, when something happens that the recipient needs to know about.
+/// The screen builds its sentence from Type and P, so the wording can change without touching stored rows.</summary>
+public class ProcNotice
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("ws")] public string WorkspaceId { get; set; } = "";
+    /// <summary>the recipient's email, lower-case</summary>
+    [BsonElement("to")] public string To { get; set; } = "";
+    /// <summary>review_asked | reviewer_done | all_done | reply | mention | to_approval | approved | returned | live | due | overdue | import_done | lu_not</summary>
+    [BsonElement("type")] public string Type { get; set; } = "";
+    [BsonElement("proc")] public string ProcedureId { get; set; } = "";
+    /// <summary>where it opens: review | resolve | approve | edit | run | view</summary>
+    [BsonElement("stage"), BsonIgnoreIfDefault] public string Stage { get; set; } = "";
+    /// <summary>the step's id in the document (opens that step), and its number as shown</summary>
+    [BsonElement("step"), BsonIgnoreIfDefault] public string Step { get; set; } = "";
+    [BsonElement("ref"), BsonIgnoreIfDefault] public string Ref { get; set; } = "";
+    [BsonElement("run"), BsonIgnoreIfDefault] public string RunId { get; set; } = "";
+    /// <summary>who did it (null for the system's own: due dates, imports)</summary>
+    [BsonElement("actor"), BsonIgnoreIfNull] public ProcPersonDoc? Actor { get; set; }
+    /// <summary>the words the sentence needs: title, rev, counts, a quote, the due date</summary>
+    [BsonElement("p")] public Dictionary<string, string> P { get; set; } = new();
+    [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
+    [BsonElement("readAt"), BsonIgnoreIfNull] public DateTime? ReadAt { get; set; }
+    /// <summary>set for notices that must be made once only (due and overdue reminders): unique with To</summary>
+    [BsonElement("key"), BsonIgnoreIfNull] public string? Key { get; set; }
+}
+
+/// <summary>A person's own choices of channel per event (in-app is always on). Id = ws|email.</summary>
+public class ProcNoticePrefs
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("email")] public Dictionary<string, bool> Email { get; set; } = new();
+    [BsonElement("teams")] public Dictionary<string, bool> Teams { get; set; } = new();
+    public static string Key(string ws, string email) => $"{ws}|{email.Trim().ToLowerInvariant()}";
+}
+
+/// <summary>An email or Teams message composed for a notice. Nothing sends these yet: every row is "held" until NLNG IT approves the channels.</summary>
+public class ProcNoticeOut
+{
+    [BsonId] public string Id { get; set; } = "";
+    [BsonElement("ws")] public string WorkspaceId { get; set; } = "";
+    [BsonElement("notice")] public string NoticeId { get; set; } = "";
+    /// <summary>email | teams</summary>
+    [BsonElement("chan")] public string Channel { get; set; } = "";
+    [BsonElement("to")] public string To { get; set; } = "";
+    [BsonElement("subject")] public string Subject { get; set; } = "";
+    [BsonElement("body")] public string Body { get; set; } = "";
+    [BsonElement("status")] public string Status { get; set; } = "held";
+    [BsonElement("at")] public DateTime At { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>The company's channel setting for one event: whether email and Teams may be used, and on for people who haven't chosen.</summary>
+public class ProcNoticeChanDoc
+{
+    [BsonElement("email")] public bool Email { get; set; }
+    [BsonElement("teams")] public bool Teams { get; set; }
 }

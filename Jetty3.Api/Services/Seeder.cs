@@ -32,6 +32,8 @@ public static class Seeder
     {
         try { await RbacSetup.EnableDryRunOnceAsync(db, log); }
         catch (Exception ex) { log.LogWarning(ex, "Dry Run module not switched on (will retry on next start)"); }
+        try { await Jetty3.Api.Endpoints.ProcedureEndpoints.RenameOldTypesOnceAsync(db, log); }
+        catch (Exception ex) { log.LogWarning(ex, "Procedure types not renamed (will retry on next start)"); }
         try { await RbacSetup.EnableProceduresOnceAsync(db, log); }
         catch (Exception ex) { log.LogWarning(ex, "Procedures module not switched on (will retry on next start)"); }
     }

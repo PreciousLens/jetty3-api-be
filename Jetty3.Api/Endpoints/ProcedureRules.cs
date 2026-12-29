@@ -30,7 +30,7 @@ public static partial class ProcedureEndpoints
     /// <summary>how many approvers a minor revision needs: the company's setting, 1 to 3, 1 when it has none (never 0: approval can't be turned off)</summary>
     internal static int MinorApproversOf(ProcCheckRules? r) => r is { MinorApprovers: > 0 } ? Math.Clamp(r.MinorApprovers, 1, 3) : 1;
 
-    private static int CheckersFor(ProcCheckRules? r, string type) => r?.Types.FirstOrDefault(t => t.Type == type) is { } t ? Math.Clamp(t.Checkers, 0, 2) : 1;
+    private static int CheckersFor(ProcCheckRules? r, string type) => r?.Types.FirstOrDefault(t => t.Type == CanonType(type)) is { } t ? Math.Clamp(t.Checkers, 0, 2) : 1;
 
     private static void MapRules(RouteGroupBuilder g)
     {
@@ -69,7 +69,7 @@ public static partial class ProcedureEndpoints
                 var members = await MembersAsync(db, c.Ws);
                 foreach (var t in req.Types.Where(t => t != null))
                 {
-                    var name = Clean(t.Type, 80); if (!TypeNames.Contains(name) || types.Any(x => x.Type == name)) continue;
+                    var name = CanonType(Clean(t.Type, 80)); if (!TypeNames.Contains(name) || types.Any(x => x.Type == name)) continue;
                     var (perr, rv, ap) = CheckPeople(members, t.Reviewers, t.Approvers, "", need: false);
                     if (perr != null) return Bad($"{name}: {perr}");
                     types.Add(new ProcTypeDefDoc
@@ -124,7 +124,7 @@ public static partial class ProcedureEndpoints
     /// the type, without the author; null when the company has none for the type</summary>
     private static object? DefaultsJson(ProcCheckRules? r, Procedure p)
     {
-        if (r?.Types.FirstOrDefault(t => t.Type == p.Type) is not { } t) return null;
+        if (r?.Types.FirstOrDefault(t => t.Type == CanonType(p.Type)) is not { } t) return null;
         var me = p.Author?.Email ?? "";
         return new
         {

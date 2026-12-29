@@ -42,9 +42,6 @@ public static partial class ProcedureEndpoints
     public record NewBody(string? Cid, string? Start, string? Route, string? From, string? Title, string? Code, string? Type, string? Originator,
         string? Rev, string? ApprovedOn, string[]? ApprovedBy, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? File, NewContent? Content);
     private const int MaxSteps = 2000, MaxSections = 200;
-    private static readonly string[] TypeNames = { "Start-up", "Commissioning", "Normal operating", "Checklist", "Maintenance", "Emergency response" };
-    /// <summary>types that run once: running one again needs a reason (the others keep a history of runs)</summary>
-    private static readonly string[] OnceTypes = { "Start-up", "Commissioning" };
     public record CrewBody(string? Lead, string? Panel, string? Field);
     public record StartBody(string? Cid, CrewBody? Crew, string? Reason);
     public record RunBody(string? Cid, string? RunId, string? Reason, string? Note);
@@ -168,15 +165,7 @@ public static partial class ProcedureEndpoints
     private static object Cfg(string scope) => new
     {
         scope,
-        types = new object[]
-        {
-            new { name = "Start-up", linksToWefs = true, reviewMonths = 36 },
-            new { name = "Commissioning", linksToWefs = true, reviewMonths = 36 },
-            new { name = "Normal operating", repeatable = true, reviewMonths = 36 },
-            new { name = "Checklist", repeatable = true, reviewMonths = 36 },
-            new { name = "Maintenance", repeatable = true, reviewMonths = 36 },
-            new { name = "Emergency response", repeatable = true, onDemand = true, practise = true, reviewMonths = 12 },
-        },
+        types = ProcTypes.Select(t => new { name = t.Name, desc = t.Desc, linksToWefs = t.Once, repeatable = !t.Once, onDemand = t.OnDemand, practise = t.Practise, reviewMonths = t.ReviewMonths }).ToArray(),
     };
 
     private static object? RunRow(Procedure p, ProcRun? r)
@@ -228,7 +217,7 @@ public static partial class ProcedureEndpoints
             .Select(x => new { name = x.m.Name, email = x.m.Email, pos = x.m.Pos.Length > 0 ? x.m.Pos : null, roles = x.t!.Roles, perform = x.m.Perform, verify = x.m.Verify }).ToList();
         return new
         {
-            runInfo = new { once = OnceTypes.Contains(p.Type), closedRuns = closed.Count, lastClosedAt = closed.Count > 0 && closed[0] != null ? Utc(closed[0]) : null },
+            runInfo = new { once = IsOnceType(p.Type), closedRuns = closed.Count, lastClosedAt = closed.Count > 0 && closed[0] != null ? Utc(closed[0]) : null },
             crewPick = pick,
             me = Me(c), now = Utc(DateTime.UtcNow),
             labels = new { reviewer = "Shift lead", deviation = "Report Deviation" },
@@ -743,7 +732,7 @@ public static partial class ProcedureEndpoints
         if (cur?.State is "running" or "paused") return Conflict($"A run of this procedure is already going{(cur.StartedBy != null ? $", started by {cur.StartedBy.Name}" : "")}.");
         if (cur?.State == "complete") return Conflict("The last run is complete but not closed out yet. Close it out first.");
         var reason = Clean(req.Reason, MaxReason);
-        if (OnceTypes.Contains(p.Type) && await db.ProcRuns.Find(x => x.ProcedureId == p.Id && x.State == "closed_out").AnyAsync() && reason.Length == 0)
+        if (IsOnceType(p.Type) && await db.ProcRuns.Find(x => x.ProcedureId == p.Id && x.State == "closed_out").AnyAsync() && reason.Length == 0)
             return Bad($"This {p.Type.ToLowerInvariant()} procedure has been run before. Give a reason for running it again.");
 
         var members = await MembersAsync(db, ws);
@@ -1025,7 +1014,7 @@ public static partial class ProcedureEndpoints
         var start = req.Start ?? ""; if (start is not ("import" or "blank" or "copy")) return Bad("Choose how to start.");
         var approved = start == "import" && req.Route == "approved";
         var title = Clean(req.Title, 200); if (title.Length == 0) return Bad("Add a name.");
-        var type = Clean(req.Type, 80); if (!TypeNames.Contains(type)) return Bad("Choose a type.");
+        var type = CanonType(Clean(req.Type, 80)); if (!TypeNames.Contains(type)) return Bad("Choose a type.");
         var members = await MembersAsync(db, ws);
         Member? Who(string? e) => members.FirstOrDefault(m => Same(m.Email, e));
         ProcPersonDoc Doc(Member m) => new() { Name = m.Name, Email = m.Email, Pos = m.Pos };

@@ -17,7 +17,6 @@ public static partial class ProcedureEndpoints
     private static bool CanApprove(Ctx c, Procedure p) => p.Status == "awaiting_approval" && c.Can("approve") && IsApprover(c, p) && !ApprovedBy(p, c.Email);
     private static bool CanSendBack(Ctx c, Procedure p) => p.Status == "awaiting_approval" && c.Can("approve") && IsApprover(c, p);
 
-    private static int ReviewMonthsOf(string type) => type == "Emergency response" ? 12 : 36;
 
     private static async Task<IResult> ApproveActAsync(Ctx c, string ws, string id, ReviewBody req, MongoStore db, AccessService access, HttpContext http)
     {

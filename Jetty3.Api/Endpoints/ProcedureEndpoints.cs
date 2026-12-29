@@ -10,7 +10,8 @@ namespace Jetty3.Api.Endpoints;
 /// The screens send one action at a time with a client-made id (cid) and get back the procedure as the server now has it.
 /// Who may do what comes from Settings › Roles, "Procedures" (proc.see, proc.perform, proc.verify, …); a step is signed
 /// by the person assigned to its role in the run's crew. Sign-offs, holds, deviations and the activity log are never edited;
-/// times are the server's. The tab only works where the "proc" module is switched on (on by default; an administrator can switch it off).</summary>
+/// times are the server's. The tab only works where the "proc" module is switched on (on by default; an administrator can switch it off),
+/// and only for administrators until Procedures:OpenToAll is set (AccessService.ProceduresOpenAsync).</summary>
 public static partial class ProcedureEndpoints
 {
     private const int MaxText = 4000, MaxReason = 1000, MaxFiles = 6, KeepCids = 400, UndoSeconds = 20;
@@ -103,11 +104,13 @@ public static partial class ProcedureEndpoints
         return perms;
     }
 
-    /// <summary>null = no access, or the module is off (an administrator may still look).</summary>
+    /// <summary>null = no access, the module is off (an administrator may still look), or Procedures is still limited to
+    /// administrators (AccessService.ProceduresOpenAsync).</summary>
     private static async Task<Ctx?> CtxAsync(MongoStore db, AccessService access, ClaimsPrincipal user, string ws)
     {
         var role = await access.RoleInAsync(user, ws);
         if (role == null) return null;
+        if (!await access.ProceduresOpenAsync(user)) return null;
         if (role != WsRoles.Admin && !await db.Modules.Find(x => x.Id == WorkspaceModule.Key(ws, "proc")).AnyAsync()) return null;
         var perms = await PermsAsync(db, role, ws);
         if (!perms.Contains("see")) return null;

@@ -102,6 +102,10 @@ public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessServ
         return u is { IsAdmin: true } && u.Status != "suspended";
     }
 
+    /// <summary>Procedures stays with administrators until it is opened to everyone: the setting Procedures:OpenToAll=true
+    /// (off unless set). Agreed 28 Dec: hidden from live users until Daniel approves it.</summary>
+    public async Task<bool> ProceduresOpenAsync(ClaimsPrincipal user) => cfg.GetValue<bool>("Procedures:OpenToAll") || await IsAdminAsync(user);
+
     public async Task<string?> RoleInAsync(ClaimsPrincipal user, string workspaceId) => (await RolesAsync(user)).GetValueOrDefault(workspaceId);
 
     public async Task<Dictionary<string, string>> RolesAsync(ClaimsPrincipal user)

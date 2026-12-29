@@ -176,6 +176,8 @@ public static class AuthEndpoints
                 department = self?.Department ?? "",
                 refInd = self?.RefInd ?? "",
                 suspended = self?.Status == "suspended" || (self?.AccessEnds is { } end && end.Date < DateTime.UtcNow.Date),
+                // Procedures: false while it is limited to administrators and this person isn't one (the side menu hides it)
+                proc = await access.ProceduresOpenAsync(http.User),
                 adminName = admin == null ? "" : string.IsNullOrWhiteSpace(admin.DisplayName) ? AccessEndpoints.NameFromEmail(admin.Email) : PersonName.Clean(admin.DisplayName),
             });
         }).RequireAuthorization();

@@ -423,7 +423,7 @@ public static partial class ProcedureEndpoints
             var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
             if (!c.Can("write")) return No("You can't create procedures in this workspace.");
             http.Response.Headers["Cache-Control"] = "no-store";
-            return Results.Ok(new { people = (await MembersAsync(db, ws, withTest: c.Can("admin"))).Select(m => new { name = m.Name, email = m.Email, pos = m.Pos.Length > 0 ? m.Pos : null, review = m.Review, approve = m.Approve }), oneCanReviewAndApprove = false });
+            return Results.Ok(new { people = (await MembersAsync(db, ws, withTest: c.Can("admin"), everyone: true)).Select(m => new { name = m.Name, email = m.Email, pos = m.Pos.Length > 0 ? m.Pos : null, review = m.Review, approve = m.Approve, role = m.Role, access = m.Access }), oneCanReviewAndApprove = false });
         });
 
         g.MapPost("", (string ws, NewBody req, MongoStore db, AccessService access, HttpContext http) => CreateAsync(ws, req, db, access, http));
@@ -935,12 +935,14 @@ public static partial class ProcedureEndpoints
 
     /* ---------- New Procedure ---------- */
 
-    private sealed record Member(string Name, string Email, string Pos, bool Review, bool Approve, bool Perform = false, bool Verify = false);
+    private sealed record Member(string Name, string Email, string Pos, bool Review, bool Approve, bool Perform = false, bool Verify = false, string Role = "", bool Access = true);
 
     /// <summary>Workspace members by name, with what their role may do with procedures. Global administrators are included.</summary>
     /// <summary>withTest: false leaves out the Procedures test accounts (§6) for lists shown to people who aren't administrators;
     /// checks of who may be sent a draft keep them, so an administrator's draft can go to them.</summary>
-    private static async Task<List<Member>> MembersAsync(MongoStore db, string ws, bool withTest = true)
+    /// <summary>everyone who can use Procedures in the workspace; with everyone, also members without Procedures access (Access false),
+    /// so the reviewer picker can say why they can't be chosen (brief section 5, gap 8)</summary>
+    private static async Task<List<Member>> MembersAsync(MongoStore db, string ws, bool withTest = true, bool everyone = false)
     {
         // the same rule as AccessService.RolesAsync: the best role from e-mail-domain groups, then a member row, administrators everywhere
         var rows = await db.Members.Find(x => x.WorkspaceId == ws).ToListAsync();
@@ -963,17 +965,20 @@ public static partial class ProcedureEndpoints
         var users = (await db.Users.Find(x => emails.Contains(x.Email)).ToListAsync()).ToDictionary(x => x.Email, StringComparer.OrdinalIgnoreCase);
         var tags = (await db.ProcPeople.Find(x => x.WorkspaceId == ws).ToListAsync()).ToDictionary(x => x.Email, StringComparer.OrdinalIgnoreCase);
         var perms = new Dictionary<string, HashSet<string>>();
+        Dictionary<string, string>? customNames = null;
         var res = new List<Member>();
         foreach (var (email, role) in byEmail)
         {
             var u = users.GetValueOrDefault(email);
             if (u != null && (u.Status == "suspended" || (u.AccessEnds is { } end && end.Date < DateTime.UtcNow.Date))) continue;
             if (TestAccounts.PermsFor(email) is not { } ps && !perms.TryGetValue(role, out ps)) perms[role] = ps = await PermsAsync(db, role, ws);
-            if (!ps.Contains("see")) continue;
+            if (!ps.Contains("see") && !everyone) continue;
             var name = PersonName.Tidy(u?.DisplayName).Name; if (name.Length == 0 || name.Contains('@')) name = AccessEndpoints.NameFromEmail(email);
             var pos = tags.GetValueOrDefault(email)?.Pos is { Length: > 0 } tp ? tp : u?.Department ?? "";
             if (!withTest && TestAccounts.IsTest(email)) continue;
-            res.Add(new Member(name, email.ToLowerInvariant(), pos, ps.Contains("review"), ps.Contains("approve"), ps.Contains("perform"), ps.Contains("verify")));
+            var see = ps.Contains("see");
+            var roleName = TestAccounts.IsTest(email) ? "Test account" : role.StartsWith("c-") ? (customNames ??= (await db.CustomRoles.Find(FilterDefinition<CustomRole>.Empty).ToListAsync()).ToDictionary(r => r.Id, r => r.Name)).GetValueOrDefault(role, "Custom") : role;
+            res.Add(new Member(name, email.ToLowerInvariant(), pos, see && ps.Contains("review"), see && ps.Contains("approve"), see && ps.Contains("perform"), see && ps.Contains("verify"), roleName, see));
         }
         return res.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList();
     }

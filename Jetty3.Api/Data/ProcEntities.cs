@@ -170,6 +170,8 @@ public class ProcBlockDoc
     [BsonElement("rows"), BsonIgnoreIfNull] public List<List<string>>? Rows { get; set; }
     [BsonElement("file"), BsonIgnoreIfNull] public DryFile? File { get; set; }
     [BsonElement("cap"), BsonIgnoreIfDefault] public string Cap { get; set; } = "";
+    /// <summary>a bullet's level: 0 a bullet, 1 a sub-bullet, 2 under that</summary>
+    [BsonElement("lv"), BsonIgnoreIfDefault] public int Lv { get; set; }
 }
 public class ProcPartDoc
 {

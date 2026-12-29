@@ -24,7 +24,7 @@ public static partial class ProcedureEndpoints
     public record EdLineupB(string? Kind, EdLineupRowB[]? Rows);
     public record EdLineupRowB(string? N, string? Tag, string? Desc, string? Pefs, string? Req);
     public record EdSectionB(string? Id, string? Ch, string? Title, string[]? Init, string[]? Fin, EdStepB[]? Steps, EdNoteB[]? Notes = null, string? InitLabel = null, string? FinLabel = null, string? No = null);
-    public record EdBlockB(string? T, string? Text, string[]? Head, string[][]? Rows, EdFileB? File, string? Cap);
+    public record EdBlockB(string? T, string? Text, string[]? Head, string[][]? Rows, EdFileB? File, string? Cap, int? Lv = null);
     public record EdPartB(string? N, string? Title, string? Kind, EdBlockB[]? Blocks);
     public record EdAppB(string? Id, string? Key, string? Title, string? Kind, EdBlockB[]? Blocks);
     /// <summary>Parts and Apps: an imported document's front parts and appendices (import b); null keeps what is stored</summary>
@@ -54,7 +54,7 @@ public static partial class ProcedureEndpoints
     private static readonly string[] BlockKinds = { "p", "h", "li", "table", "pic", "file" }, PartKinds = { "front", "safety", "appendices", "docs", "strategy", "sketch", "other" }, AppKinds = { "file", "table", "log", "text" };
     private static readonly Regex AppKeyRe = new(@"^[A-Z]?\d{0,2}[A-Z]?$");
 
-    private static object BlockJson(ProcBlockDoc b) => new { t = b.T, text = b.Text.Length > 0 ? b.Text : null, head = b.Head, rows = b.Rows, file = b.File == null ? null : FileJson(b.File), cap = b.Cap.Length > 0 ? b.Cap : null };
+    private static object BlockJson(ProcBlockDoc b) => new { t = b.T, text = b.Text.Length > 0 ? b.Text : null, head = b.Head, rows = b.Rows, file = b.File == null ? null : FileJson(b.File), cap = b.Cap.Length > 0 ? b.Cap : null, lv = b.Lv > 0 ? b.Lv : (int?)null };
     /// <summary>the files of the front parts and appendices</summary>
     private static IEnumerable<DryFile> PartFiles(ProcOverviewDoc? o) =>
         o == null ? Enumerable.Empty<DryFile>() : (o.Parts ?? new()).SelectMany(x => x.Blocks).Concat((o.Apps ?? new()).SelectMany(x => x.Blocks)).Where(b => b.File != null).Select(b => b.File!);
@@ -68,7 +68,8 @@ public static partial class ProcedureEndpoints
             "table" => new ProcBlockDoc { T = "table", Head = (b.Head ?? Array.Empty<string>()).Take(MaxBlockCols).Select(x => Clean(x, 500)).ToList(),
                 Rows = (b.Rows ?? Array.Empty<string[]>()).Where(r => r != null).Take(MaxBlockRows).Select(r => r.Take(MaxBlockCols).Select(x => Clean(x, 2000)).ToList()).ToList() },
             "pic" or "file" => fileOf(b.File?.Id) is { } f ? new ProcBlockDoc { T = b.T!, File = f, Cap = Clean(b.Cap, 500) } : null,
-            _ => new ProcBlockDoc { T = b.T!, Text = Clean(b.Text, MaxText) },
+            // a bullet keeps its level (0 a bullet, 1 a sub-bullet, 2 under that), as the document has it
+            _ => new ProcBlockDoc { T = b.T!, Text = Clean(b.Text, MaxText), Lv = b.T == "li" ? Math.Clamp(b.Lv ?? 0, 0, 2) : 0 },
         }).Where(b => b != null && (b.T is "table" or "pic" or "file" || b.Text.Length > 0)).Select(b => b!).ToList();
 
     /// <summary>a reading outside its limits; a limit that isn't set yet (a draft) doesn't count</summary>

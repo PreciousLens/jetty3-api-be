@@ -216,7 +216,7 @@ public static partial class ProcedureEndpoints
         var closed = await db.ProcRuns.Find(x => x.ProcedureId == p.Id && x.State == "closed_out").SortByDescending(x => x.ClosedAt).Project(x => x.ClosedAt).ToListAsync();
         // who can be put on the crew: only worked out for someone about to start a run
         var startable = p.Status == "approved" && (c.Can("release") || c.Can("verify")) && r?.State is not ("running" or "paused" or "complete");
-        var pick = !startable ? null : (await MembersAsync(db, c.Ws)).Select(m => (m, t: tags.FirstOrDefault(t => Same(t.Email, m.Email)))).Where(x => x.t != null)
+        var pick = !startable ? null : (await MembersAsync(db, c.Ws, withTest: c.Can("admin"))).Select(m => (m, t: tags.FirstOrDefault(t => Same(t.Email, m.Email)))).Where(x => x.t != null)
             .Select(x => new { name = x.m.Name, email = x.m.Email, pos = x.m.Pos.Length > 0 ? x.m.Pos : null, roles = x.t!.Roles, perform = x.m.Perform, verify = x.m.Verify }).ToList();
         return new
         {
@@ -423,7 +423,7 @@ public static partial class ProcedureEndpoints
             var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
             if (!c.Can("write")) return No("You can't create procedures in this workspace.");
             http.Response.Headers["Cache-Control"] = "no-store";
-            return Results.Ok(new { people = (await MembersAsync(db, ws)).Select(m => new { name = m.Name, email = m.Email, pos = m.Pos.Length > 0 ? m.Pos : null, review = m.Review, approve = m.Approve }), oneCanReviewAndApprove = false });
+            return Results.Ok(new { people = (await MembersAsync(db, ws, withTest: c.Can("admin"))).Select(m => new { name = m.Name, email = m.Email, pos = m.Pos.Length > 0 ? m.Pos : null, review = m.Review, approve = m.Approve }), oneCanReviewAndApprove = false });
         });
 
         g.MapPost("", (string ws, NewBody req, MongoStore db, AccessService access, HttpContext http) => CreateAsync(ws, req, db, access, http));
@@ -938,7 +938,9 @@ public static partial class ProcedureEndpoints
     private sealed record Member(string Name, string Email, string Pos, bool Review, bool Approve, bool Perform = false, bool Verify = false);
 
     /// <summary>Workspace members by name, with what their role may do with procedures. Global administrators are included.</summary>
-    private static async Task<List<Member>> MembersAsync(MongoStore db, string ws)
+    /// <summary>withTest: false leaves out the Procedures test accounts (§6) for lists shown to people who aren't administrators;
+    /// checks of who may be sent a draft keep them, so an administrator's draft can go to them.</summary>
+    private static async Task<List<Member>> MembersAsync(MongoStore db, string ws, bool withTest = true)
     {
         // the same rule as AccessService.RolesAsync: the best role from e-mail-domain groups, then a member row, administrators everywhere
         var rows = await db.Members.Find(x => x.WorkspaceId == ws).ToListAsync();
@@ -970,6 +972,7 @@ public static partial class ProcedureEndpoints
             if (!ps.Contains("see")) continue;
             var name = PersonName.Tidy(u?.DisplayName).Name; if (name.Length == 0 || name.Contains('@')) name = AccessEndpoints.NameFromEmail(email);
             var pos = tags.GetValueOrDefault(email)?.Pos is { Length: > 0 } tp ? tp : u?.Department ?? "";
+            if (!withTest && TestAccounts.IsTest(email)) continue;
             res.Add(new Member(name, email.ToLowerInvariant(), pos, ps.Contains("review"), ps.Contains("approve"), ps.Contains("perform"), ps.Contains("verify")));
         }
         return res.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList();

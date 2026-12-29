@@ -144,6 +144,7 @@ public static class WorkspaceEndpoints
         {
             if (!await access.CanReadAsync(http.User, id)) return Results.Json(new { message = "You don't have access to this workspace" }, statusCode: 403);
             var users = await db.Users.Find(x => x.Status != "suspended").Project(x => new { x.RefInd, x.DisplayName, x.Email, x.Department }).ToListAsync();
+            users.RemoveAll(x => TestAccounts.IsTest(x.Email)); // the Procedures test accounts (§6) aren't in the people pickers
             http.Response.Headers["Cache-Control"] = "no-store";
             return Results.Ok(users
                 .Select(p => { var (n, r) = PersonName.Tidy(p.DisplayName); var code = (p.RefInd ?? "").Trim().ToUpperInvariant();

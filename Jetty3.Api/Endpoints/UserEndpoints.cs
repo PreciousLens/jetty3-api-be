@@ -15,10 +15,11 @@ public static class UserEndpoints
     {
         var g = app.MapGroup("/api/users").RequireAuthorization();
 
-        g.MapGet("", async (MongoStore db, AccessService access) =>
+        g.MapGet("", async (MongoStore db, AccessService access, HttpContext http) =>
         {
             await access.EnsureOwnerAsync();
-            var all = (await db.Users.Find(FilterDefinition<AppUser>.Empty).ToListAsync()).OrderBy(x => x.Email, StringComparer.Ordinal).ToList();
+            var admin = await access.IsAdminAsync(http.User);
+            var all = (await db.Users.Find(FilterDefinition<AppUser>.Empty).ToListAsync()).HideFrom(admin, x => x.Email).OrderBy(x => x.Email, StringComparer.Ordinal).ToList();
             return Results.Ok(new
             {
                 owner = all.FirstOrDefault(x => x.Role == Roles.Owner)?.Email ?? "",

@@ -144,6 +144,7 @@ public static class DryRunEndpoints
             // everyone with an account (with or without a position code); the page adds the workspace's own people list
             var people = await db.Users.Find(x => x.Status != "suspended")
                 .Project(x => new { x.RefInd, x.DisplayName, x.Email, x.Department }).ToListAsync();
+            people.RemoveAll(x => TestAccounts.IsTest(x.Email)); // the Procedures test accounts (§6) aren't people to assign checks to
             http.Response.Headers["Cache-Control"] = "no-store";
             return Results.Ok(new
             {

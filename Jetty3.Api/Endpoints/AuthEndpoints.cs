@@ -9,6 +9,7 @@ namespace Jetty3.Api.Endpoints;
 
 public record LocalLoginRequest(string Username, string Password);
 public record DevLoginRequest(string Email);
+public record TestAsRequest(string? Who);
 public record CasLoginRequest(string Ticket, string Service, string? State);
 public record TwoFactorRequest(string Ticket, string Code);
 
@@ -146,6 +147,20 @@ public static class AuthEndpoints
                 return Results.Ok(new { token, expiresAt = exp });
             }).AllowAnonymous();
 
+        // Switch to a test account (brief §6): administrators only, signed in as themselves (a test account can't switch on).
+        // A short sign-in for "Test Reviewer" or "Test Approver"; the page keeps the administrator's own sign-in to switch back.
+        app.MapPost("/api/auth/test-as", async (TestAsRequest req, HttpContext http, AccessService access, LocalTokenService tokens, MongoStore db) =>
+        {
+            if (TestAccounts.IsTest(http.User.Email()) || !await access.IsAdminAsync(http.User))
+                return Results.Json(new { message = "Only an administrator can switch to a test account." }, statusCode: 403);
+            var key = (req.Who ?? "").Trim().ToLowerInvariant();
+            if (!TestAccounts.ByKey.TryGetValue(key, out var t)) return Results.BadRequest(new { message = "Choose the test reviewer or the test approver." });
+            await TestAccounts.EnsureAsync(db, key, http.User.Email());
+            var (token, exp) = tokens.Issue(t.Email, t.Name, "test", TimeSpan.FromHours(8));
+            await access.AuditAsync(http.User, Ws.Jetty3, "auth.test-as", $"switched to {t.Name}");
+            return Results.Ok(new { token, expiresAt = exp, email = t.Email, name = t.Name });
+        }).RequireAuthorization();
+
         // Who am I: role in every workspace I can see (roles), whether I'm the administrator, and my own preferences.
         // role / canEdit / isOwner describe Jetty 3, as before. Every call also refreshes the directory from the sign-in.
         app.MapGet("/api/me", async (HttpContext http, AccessService access, MongoStore db) =>
@@ -178,6 +193,8 @@ public static class AuthEndpoints
                 suspended = self?.Status == "suspended" || (self?.AccessEnds is { } end && end.Date < DateTime.UtcNow.Date),
                 // Procedures: false while it is limited to administrators and this person isn't one (the side menu hides it)
                 proc = await access.ProceduresOpenAsync(http.User),
+                // a test account (brief §6): the page shows who is being tested as, with Switch back
+                test = TestAccounts.IsTest(myEmail),
                 adminName = admin == null ? "" : string.IsNullOrWhiteSpace(admin.DisplayName) ? AccessEndpoints.NameFromEmail(admin.Email) : PersonName.Clean(admin.DisplayName),
             });
         }).RequireAuthorization();

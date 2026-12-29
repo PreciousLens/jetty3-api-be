@@ -238,9 +238,10 @@ public static partial class AccessEndpoints
         var auditTask = SafeAuditAsync(db, auditFilter);
 
         await Task.WhenAll(membersTask, modsTask, usersTask, groupsTask, grolesTask, permsTask, reqsTask, auditTask);
-        var members = await membersTask;
+        // the Procedures test accounts (§6): administrators see them (department "Test account"); workspace owners don't
+        var members = (await membersTask).HideFrom(c.IsAdmin, x => x.Email).ToList();
         var mods = await modsTask;
-        var users = await usersTask;
+        var users = (await usersTask).HideFrom(c.IsAdmin, x => x.Email).ToList();
         var groups = await groupsTask;
         var groles = await grolesTask;
         var perms = await permsTask;

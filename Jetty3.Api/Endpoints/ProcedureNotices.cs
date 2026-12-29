@@ -45,7 +45,7 @@ public static partial class ProcedureEndpoints
                 };
                 try { await db.ProcNotices.InsertOneAsync(n); }
                 catch (MongoWriteException e) when (e.WriteError.Category == ServerErrorCategory.DuplicateKey) { continue; } // a reminder already made
-                if (!NoticeChannels) continue;
+                if (!NoticeChannels || TestAccounts.IsTest(email)) continue; // a test account (§6) gets in-app notices only
                 var mine = await db.ProcNoticePrefs.Find(x => x.Id == ProcNoticePrefs.Key(p.WorkspaceId, email)).FirstOrDefaultAsync();
                 var (byEmail, byTeams) = ProcNoticeRules.Channels(type, true, rules?.Notices?.GetValueOrDefault(type), mine);
                 var text = ProcNoticeRules.Sentence(type, n.Actor?.Name, P, reff);

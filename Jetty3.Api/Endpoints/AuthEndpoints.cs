@@ -148,13 +148,13 @@ public static class AuthEndpoints
             }).AllowAnonymous();
 
         // Switch to a test account (brief §6): administrators only, signed in as themselves (a test account can't switch on).
-        // A short sign-in for "Test Reviewer" or "Test Approver"; the page keeps the administrator's own sign-in to switch back.
+        // A short sign-in for the Test Authors, Reviewers, Approvers, Operators or Supervisor; the page keeps the administrator's own sign-in to switch back.
         app.MapPost("/api/auth/test-as", async (TestAsRequest req, HttpContext http, AccessService access, LocalTokenService tokens, MongoStore db) =>
         {
             if (TestAccounts.IsTest(http.User.Email()) || !await access.IsAdminAsync(http.User))
                 return Results.Json(new { message = "Only an administrator can switch to a test account." }, statusCode: 403);
             var key = (req.Who ?? "").Trim().ToLowerInvariant();
-            if (!TestAccounts.ByKey.TryGetValue(key, out var t)) return Results.BadRequest(new { message = "Choose the test reviewer or the test approver." });
+            if (!TestAccounts.ByKey.TryGetValue(key, out var t)) return Results.BadRequest(new { message = "Choose a test account: author1–2, reviewer1–3, approver1–3, operator1–2 or supervisor." });
             await TestAccounts.EnsureAsync(db, key, http.User.Email());
             var (token, exp) = tokens.Issue(t.Email, t.Name, "test", TimeSpan.FromHours(8));
             await access.AuditAsync(http.User, Ws.Jetty3, "auth.test-as", $"switched to {t.Name}");

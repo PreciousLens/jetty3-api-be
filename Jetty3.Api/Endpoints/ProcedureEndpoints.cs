@@ -112,9 +112,9 @@ public static partial class ProcedureEndpoints
         if (role == null) return null;
         if (!await access.ProceduresOpenAsync(user)) return null;
         if (role != WsRoles.Admin && !await db.Modules.Find(x => x.Id == WorkspaceModule.Key(ws, "proc")).AnyAsync()) return null;
-        var perms = await PermsAsync(db, role, ws);
-        if (!perms.Contains("see")) return null;
         var email = user.Email();
+        var perms = TestAccounts.PermsFor(email) ?? await PermsAsync(db, role, ws);
+        if (!perms.Contains("see")) return null;
         var me = await db.Users.Find(x => x.Email == email).Project(x => new { x.DisplayName }).FirstOrDefaultAsync();
         var (dirName, _) = PersonName.Tidy(me?.DisplayName);
         var name = dirName.Length > 0 ? dirName : PersonName.Tidy(user.DisplayName()).Name;
@@ -968,7 +968,7 @@ public static partial class ProcedureEndpoints
         {
             var u = users.GetValueOrDefault(email);
             if (u != null && (u.Status == "suspended" || (u.AccessEnds is { } end && end.Date < DateTime.UtcNow.Date))) continue;
-            if (!perms.TryGetValue(role, out var ps)) perms[role] = ps = await PermsAsync(db, role, ws);
+            if (TestAccounts.PermsFor(email) is not { } ps && !perms.TryGetValue(role, out ps)) perms[role] = ps = await PermsAsync(db, role, ws);
             if (!ps.Contains("see")) continue;
             var name = PersonName.Tidy(u?.DisplayName).Name; if (name.Length == 0 || name.Contains('@')) name = AccessEndpoints.NameFromEmail(email);
             var pos = tags.GetValueOrDefault(email)?.Pos is { Length: > 0 } tp ? tp : u?.Department ?? "";

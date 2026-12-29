@@ -255,7 +255,7 @@ public class Procedure
     /// <summary>suggestions and comments the author still has to answer (resolving)</summary>
     [BsonElement("openItems")] public int OpenItems { get; set; }
     /// <summary>the client id of the request that created it, so a repeated request doesn't create a second one</summary>
-    [BsonElement("cid"), BsonIgnoreIfDefault] public string Cid { get; set; } = "";
+    [BsonElement("cid"), BsonIgnoreIfDefault, BsonDefaultValue("")] public string Cid { get; set; } = "";
     /// <summary>goes up by one with every save from the editor; a save based on an older version is refused</summary>
     [BsonElement("version")] public int Version { get; set; }
     /// <summary>client ids of Send for Review requests, so a repeated request isn't sent twice</summary>
@@ -720,7 +720,9 @@ public class ProcCommentDoc
     [BsonElement("sys"), BsonIgnoreIfDefault] public string Sys { get; set; } = "";
     [BsonElement("editedAt")] public DateTime? EditedAt { get; set; }
     [BsonElement("deleted")] public bool Deleted { get; set; }
-    [BsonElement("cid"), BsonIgnoreIfDefault] public string Cid { get; set; } = "";
+    /// <summary>system notes (hold, deviation, check) have no client id and save none: the unique index (runId, cid) only skips
+    /// documents without the field, so a second "" in a run would clash</summary>
+    [BsonElement("cid"), BsonIgnoreIfDefault, BsonDefaultValue("")] public string Cid { get; set; } = "";
 }
 
 /// <summary>The activity log: one line per action. Only ever inserted.</summary>

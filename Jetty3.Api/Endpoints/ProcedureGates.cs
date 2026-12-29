@@ -84,7 +84,7 @@ public static partial class ProcedureEndpoints
                 if (req.Version is { } v && v != p.Version) return Conflict("The procedure changed since you opened it. Reload it and try again.");
                 {
                     if (p.Steps.Count == 0) return Bad("The procedure has no steps.");
-                    if (p.Steps.FirstOrDefault(s => s.Flag.Length > 0) is { } fl) return Bad($"Step {(fl.No.Length > 0 ? fl.No : fl.Ref)} still needs checking against the signed document.");
+                    // a step still flagged from the import is a reminder in the publish dialog, never a block (brief section 5, gap 6)
                     if (p.Steps.FirstOrDefault(s => s.Text.Trim().Length == 0) is { } empty) return Bad($"Step {(empty.No.Length > 0 ? empty.No : empty.Ref)} has no wording yet.");
                     if (req.Checked != true) return Bad("Tick that you checked every step against the signed document.");
                     var need = CheckersFor(rules, p.Type);

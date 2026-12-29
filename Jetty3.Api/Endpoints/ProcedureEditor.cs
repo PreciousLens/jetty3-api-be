@@ -373,19 +373,10 @@ public static partial class ProcedureEndpoints
         if (p.Route == "approved") return Conflict("An approved document is published after its checks, not sent for review.");
         if (req.Version != p.Version) return Conflict("The draft changed since you previewed it. Preview it again, then send it.");
         if (p.Steps.Count == 0) return Bad("Add at least one step before you send it.");
-        // an imported draft goes for review only once every step the import flagged is checked against the document (brief 9.4av)
-        if (p.Steps.FirstOrDefault(s => s.Flag.Length > 0) is { } fl) return Bad($"Step {(fl.No.Length > 0 ? fl.No : fl.Ref)} still needs checking against the original document.");
+        // a step still flagged from the import is a reminder in the send dialog, never a block (brief section 5, gap 6)
         if (p.Steps.FirstOrDefault(s => s.Text.Trim().Length == 0) is { } empty) return Bad($"Step {(empty.No.Length > 0 ? empty.No : empty.Ref)} has no wording yet.");
         if (p.Sections.FirstOrDefault(s => !p.Steps.Any(x => x.Section == s.Key)) is { } bare) return Bad($"Section {bare.Key} has no steps.");
-        var o = p.Overview ?? new ProcOverviewDoc();
-        var miss = new List<string>();
-        if (o.Summary.Length == 0) miss.Add("Description and Summary");
-        if (o.Purpose.Count == 0) miss.Add("Purpose");
-        if (o.Prerequisites.Count == 0) miss.Add("Before You Start");
-        if (o.Start.Length == 0) miss.Add("Start Condition");
-        if (o.End.Length == 0) miss.Add("End Condition");
-        if (o.Hazards.Count == 0) miss.Add("Hazards and Controls");
-        if (miss.Count > 0) return Bad($"Fill in {string.Join(", ", miss)} first.");
+        // empty Overview headings are recommended, shown as a reminder in the send dialog; they never stop sending (brief section 5, gap 5)
         // reviewers, approvers and times are chosen in the Send for Review window (brief 9.4t); without them, those already on the draft
         var rv = p.Reviewers; var ap = p.Approvers;
         // a minor revision (typo-only) may go straight to approval, on the company's lighter route; never without approval

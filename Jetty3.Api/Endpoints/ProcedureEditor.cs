@@ -29,7 +29,7 @@ public static partial class ProcedureEndpoints
     public record EdAppB(string? Id, string? Key, string? Title, string? Kind, EdBlockB[]? Blocks);
     /// <summary>Parts and Apps: an imported document's front parts and appendices (import b); null keeps what is stored</summary>
     public record EdOverviewB(string? Summary, string? Purpose, string[]? Prereq, string? Start, string? End, string[]? Haz, string[]? Refs, string? Ppe, EdPartB[]? Parts = null);
-    public record EdDocB(string? OverviewNum, EdOverviewB? Overview, EdSectionB[]? Sections, string? Num = null, EdAppB[]? Apps = null);
+    public record EdDocB(string? OverviewNum, EdOverviewB? Overview, EdSectionB[]? Sections, string? Num = null, EdAppB[]? Apps = null, string[]? CrewRoles = null);
     public record SaveBody(int? Version, string? Title, EdDocB? Doc);
     public record DismissBody(string[]? Keys);
     public record SendBody(string? Cid, int? Version, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? Note, bool? Minor = null);
@@ -168,6 +168,7 @@ public static partial class ProcedureEndpoints
                     parts = o.Parts is { Count: > 0 } ps ? ps.Select(x => new { n = x.N, title = x.Title, kind = x.Kind, blocks = x.Blocks.Select(BlockJson) }) : null,
                 },
                 apps = o.Apps is { Count: > 0 } aps ? aps.Select(x => new { id = x.Id, key = x.Key, title = x.Title, kind = x.Kind, blocks = x.Blocks.Select(BlockJson) }) : null,
+                crewRoles = o.CrewRoles is { Count: > 0 } cr ? cr : null,
                 sections = p.Sections.Select(s => new
                 {
                     id = SecId(s), ch = s.Ch ?? ChOf(s.Key), no = s.No.Length > 0 ? s.No : null, title = s.Title, init = s.Init ?? new(), fin = s.Fin ?? new(),
@@ -361,7 +362,7 @@ public static partial class ProcedureEndpoints
             Prerequisites = Ls(ob.Prereq, 1000), Start = Clean(ob.Start, MaxText), End = Clean(ob.End, MaxText), Ppe = ob.Ppe == null ? oo.Ppe : Clean(ob.Ppe, 2000),
             Hazards = Ls(ob.Haz, 2000).Select(h => haz.TryGetValue(h, out var e) ? e : new ProcHazardDoc { Text = h }).ToList(),
             References = Ls(ob.Refs, 500).Select(h => refs.TryGetValue(h, out var e) ? e : new ProcReferenceDoc { Text = h }).ToList(),
-            Parts = oo.Parts, Apps = oo.Apps,
+            Parts = oo.Parts, Apps = oo.Apps, CrewRoles = oo.CrewRoles,
         };
         // the imported front parts and appendices: null keeps what is stored (the editor shows them read-only)
         if (ob?.Parts != null)
@@ -371,10 +372,26 @@ public static partial class ProcedureEndpoints
         {
             var al = d.Apps.Where(x => x != null).Take(MaxApps).Select(x => new ProcAppDoc { Id = Uid(x.Id, "app"), Key = Clean(x.Key, 4).ToUpperInvariant() is var k && AppKeyRe.IsMatch(k) ? k : "",
                 Title = Clean(x.Title, 200), Kind = AppKinds.Contains(x.Kind) ? x.Kind! : "text", Blocks = Blocks(x.Blocks, FileOf) }).ToList();
-            if (ob == null) ov = new ProcOverviewDoc { Summary = oo.Summary, Purpose = oo.Purpose, Prerequisites = oo.Prerequisites, Start = oo.Start, End = oo.End, Hazards = oo.Hazards, Ppe = oo.Ppe, References = oo.References, Parts = oo.Parts };
+            if (ob == null) ov = new ProcOverviewDoc { Summary = oo.Summary, Purpose = oo.Purpose, Prerequisites = oo.Prerequisites, Start = oo.Start, End = oo.End, Hazards = oo.Hazards, Ppe = oo.Ppe, References = oo.References, Parts = oo.Parts, CrewRoles = oo.CrewRoles };
             ov.Apps = al.Count > 0 ? al : null;
         }
+        // extra crew roles (30 Dec): null keeps what is stored
+        if (d.CrewRoles != null)
+        {
+            if (ReferenceEquals(ov, oo)) ov = new ProcOverviewDoc { Summary = oo.Summary, Purpose = oo.Purpose, Prerequisites = oo.Prerequisites, Start = oo.Start, End = oo.End, Hazards = oo.Hazards, Ppe = oo.Ppe, References = oo.References, Parts = oo.Parts, Apps = oo.Apps };
+            ov.CrewRoles = CrewRolesOf(d.CrewRoles);
+        }
         return (null, secs, steps, ov);
+    }
+
+    /// <summary>A procedure's extra crew roles as stored: trimmed, at most 40 characters and 12 roles, no repeats, none of the three
+    /// roles that have steps (Shift Lead, Panel, Field, whatever the workspace calls them); null when there are none.</summary>
+    internal static List<string>? CrewRolesOf(IEnumerable<string?>? names)
+    {
+        var core = new[] { "shift lead", "supervisor", "panel", "panel operator", "field", "field operator", "lead" };
+        var l = (names ?? Enumerable.Empty<string?>()).Select(x => Clean(x, 40)).Where(x => x.Length > 0 && !core.Contains(x.ToLowerInvariant()))
+            .GroupBy(x => x.ToLowerInvariant()).Select(g => g.First()).Take(12).ToList();
+        return l.Count > 0 ? l : null;
     }
 
     private static async Task<IResult> SendAsync(string ws, string id, SendBody req, MongoStore db, AccessService access, HttpContext http)

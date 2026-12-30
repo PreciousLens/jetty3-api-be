@@ -12,6 +12,17 @@ public class ProcPersonDoc
     [BsonElement("name")] public string Name { get; set; } = "";
     [BsonElement("email")] public string Email { get; set; } = "";
     [BsonElement("pos"), BsonIgnoreIfDefault] public string Pos { get; set; } = "";
+    /// <summary>on a run's crew without an app account (no email; 30 Dec): the shift lead signs their steps for them</summary>
+    [BsonElement("guest"), BsonIgnoreIfDefault] public bool Guest { get; set; }
+    [BsonElement("co"), BsonIgnoreIfDefault] public string Company { get; set; } = "";
+    [BsonElement("phone"), BsonIgnoreIfDefault] public string Phone { get; set; } = "";
+}
+
+/// <summary>someone in one of the procedure's extra crew roles (Electrician, Instrument technician...) for a run: on the record only</summary>
+public class ProcExtraDoc
+{
+    [BsonElement("role")] public string Role { get; set; } = "";
+    [BsonElement("p")] public ProcPersonDoc Person { get; set; } = new();
 }
 
 public class ProcReadingDoc
@@ -159,6 +170,8 @@ public class ProcOverviewDoc
     [BsonElement("parts"), BsonIgnoreIfNull] public List<ProcPartDoc>? Parts { get; set; }
     /// <summary>an imported document's appendices: drawings (files), registers (tables), logs</summary>
     [BsonElement("apps"), BsonIgnoreIfNull] public List<ProcAppDoc>? Apps { get; set; }
+    /// <summary>crew roles beyond Shift Lead, Panel and Field (30 Dec): filled at Start Run, on the record only (no steps of their own)</summary>
+    [BsonElement("crewRoles"), BsonIgnoreIfNull] public List<string>? CrewRoles { get; set; }
 }
 
 /// <summary>a block of an imported front part or appendix: t is p, h, li, table, pic or file</summary>
@@ -626,6 +639,8 @@ public class ProcStepState
     /// <summary>done | signed | on_hold</summary>
     [BsonElement("status")] public string Status { get; set; } = "done";
     [BsonElement("by"), BsonIgnoreIfNull] public ProcPersonDoc? By { get; set; }
+    /// <summary>signed by the shift lead for this crew member, who has no app account (30 Dec)</summary>
+    [BsonElement("for"), BsonIgnoreIfNull] public ProcPersonDoc? For { get; set; }
     [BsonElement("at")] public DateTime? At { get; set; }
     /// <summary>recorded details as label/value pairs</summary>
     [BsonElement("values")] public List<string[]> Values { get; set; } = new();
@@ -683,6 +698,8 @@ public class ProcRun
     [BsonElement("startedBy"), BsonIgnoreIfNull] public ProcPersonDoc? StartedBy { get; set; }
     /// <summary>by step role: panel, field, super, and lead (the shift lead, who answers deviations and checks)</summary>
     [BsonElement("crew")] public Dictionary<string, ProcPersonDoc> Crew { get; set; } = new();
+    /// <summary>people in the procedure's extra crew roles (30 Dec), on the record only; absent when there are none</summary>
+    [BsonElement("extra"), BsonIgnoreIfNull] public List<ProcExtraDoc>? Extra { get; set; }
     [BsonElement("steps")] public List<ProcStepState> Steps { get; set; } = new();
     /// <summary>line-up items checked so far (9.4az), one per item of a line-up step; kept after the step is confirmed</summary>
     [BsonElement("lu")] public List<ProcLuItemDoc> Lu { get; set; } = new();

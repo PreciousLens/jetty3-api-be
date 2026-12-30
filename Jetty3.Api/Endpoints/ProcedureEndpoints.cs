@@ -43,7 +43,11 @@ public static partial class ProcedureEndpoints
     public record NewBody(string? Cid, string? Start, string? Route, string? From, string? Title, string? Code, string? Type, string? Originator,
         string? Rev, string? ApprovedOn, string[]? ApprovedBy, string[]? Reviewers, string[]? Approvers, int? ReviewDays, int? ApproveDays, string? File, NewContent? Content);
     private const int MaxSteps = 2000, MaxSections = 200;
-    public record CrewBody(string? Lead, string? Panel, string? Field);
+    /// <summary>the crew for a run: emails of members; Panel or Field may instead be someone without an app account (PanelGuest,
+    /// FieldGuest); Extra fills the procedure's extra crew roles, each with a member's email or a name (30 Dec)</summary>
+    public record CrewBody(string? Lead, string? Panel, string? Field, GuestBody? PanelGuest = null, GuestBody? FieldGuest = null, ExtraBody[]? Extra = null);
+    public record GuestBody(string? Name, string? Company, string? Phone);
+    public record ExtraBody(string? Role, string? Email, GuestBody? Guest);
     public record StartBody(string? Cid, CrewBody? Crew, string? Reason);
     public record RunBody(string? Cid, string? RunId, string? Reason, string? Note);
 
@@ -151,7 +155,11 @@ public static partial class ProcedureEndpoints
 
     private static bool IsMe(Ctx c, ProcPersonDoc? x) => x != null && Same(x.Email, c.Email);
     private static ProcPersonDoc? Assignee(ProcRun r, ProcStepDoc s) => r.Crew.GetValueOrDefault(s.Role);
-    private static bool Assigned(Ctx c, ProcRun r, ProcStepDoc s) => c.Can("perform") && IsMe(c, Assignee(r, s));
+    /// <summary>the person doing the step; for a crew member without an app account, the shift lead acts for them (30 Dec)</summary>
+    private static bool Assigned(Ctx c, ProcRun r, ProcStepDoc s) =>
+        Assignee(r, s) is { } a && (a.Guest ? IsMe(c, r.Crew.GetValueOrDefault("lead")) : c.Can("perform") && IsMe(c, a));
+    /// <summary>on the run's crew with an app account: a step role, the shift lead or one of the extra roles</summary>
+    private static bool OnCrew(Ctx c, ProcRun r) => r.Crew.Values.Any(x => IsMe(c, x)) || (r.Extra ?? new()).Any(x => IsMe(c, x.Person));
     private static ProcHandoverDoc? PendingHandover(ProcRun r, string role) => r.Handovers.FirstOrDefault(h => h.Role == role && h.AcceptedAt == null);
     /// <summary>answers deviations and does independent checks: the run's shift lead; with no lead, anyone on the crew who can verify</summary>
     private static bool Reviewer(Ctx c, ProcRun r) =>
@@ -161,7 +169,9 @@ public static partial class ProcedureEndpoints
 
     /* ---------- what the screens get ---------- */
 
-    private static object Person(ProcPersonDoc? x) => x == null ? null! : x.Pos.Length > 0 ? new { name = x.Name, email = x.Email, pos = x.Pos } : new { name = x.Name, email = x.Email };
+    private static object Person(ProcPersonDoc? x) => x == null ? null! : x.Guest
+        ? new { name = x.Name, email = "", pos = x.Pos.Length > 0 ? x.Pos : null, guest = true, company = x.Company.Length > 0 ? x.Company : null, phone = x.Phone.Length > 0 ? x.Phone : null }
+        : x.Pos.Length > 0 ? new { name = x.Name, email = x.Email, pos = x.Pos } : new { name = x.Name, email = x.Email };
 
     private static object Me(Ctx c) => new { email = c.Email, name = c.Name, perms = c.Perms.OrderBy(x => x).ToList(), stepRoles = c.StepRoles.Select(x => RoleLabel.GetValueOrDefault(x, x)).ToList() };
 
@@ -234,6 +244,7 @@ public static partial class ProcedureEndpoints
             proc = new
             {
                 id = p.Id, code = p.Code, title = p.Title, rev = p.Rev, type = p.Type, status = p.Status, signedPdf = p.SignedPdf.Length > 0, route = p.Route,
+                crewRoles = p.Overview?.CrewRoles is { Count: > 0 } crs ? crs : null, // extra crew roles, filled at Start Run (30 Dec)
                 pdfId = p.SignedPdf.Length > 0 ? p.SignedPdf : null, // the side panel's Signed copy (PDF) (30 Dec)
                 overviewNum = p.OverviewNum, num, sections = p.Sections.Select(x => new { key = x.Key, title = x.Title, id = SecId(x), no = x.No.Length > 0 ? x.No : null,
                     notes = (x.Notes ?? new()).Select(NoteJson), initLabel = x.InitLabel.Length > 0 ? x.InitLabel : null, finLabel = x.FinLabel.Length > 0 ? x.FinLabel : null }), steps = p.Steps.Select(Step),
@@ -256,9 +267,10 @@ public static partial class ProcedureEndpoints
                 closedBy = r.ClosedBy == null ? null : Person(r.ClosedBy), closeNote = r.CloseNote.Length > 0 ? r.CloseNote : null,
                 pauses = r.Pauses.Select(x => new { reason = x.Reason, by = Person(x.By), at = Utc(x.At), resumedAt = x.ResumedAt == null ? null : Utc(x.ResumedAt), resumedBy = x.ResumedBy == null ? null : Person(x.ResumedBy) }),
                 crew = r.Crew.ToDictionary(x => x.Key, x => Person(x.Value)),
+                extra = r.Extra is { Count: > 0 } ex ? ex.Select(x => new { role = x.Role, person = Person(x.Person) }) : null,
                 steps = r.Steps.ToDictionary(x => x.Ref, x => (object)new
                 {
-                    status = x.Status, by = x.By == null ? null : Person(x.By), at = x.At == null ? null : Utc(x.At),
+                    status = x.Status, by = x.By == null ? null : Person(x.By), @for = x.For == null ? null : Person(x.For), at = x.At == null ? null : Utc(x.At),
                     values = x.Values.Count > 0 ? x.Values : null,
                     hold = x.Hold == null ? null : new { reason = x.Hold.Reason, by = Person(x.Hold.By), at = Utc(x.Hold.At) },
                     late = x.Late,
@@ -610,7 +622,9 @@ public static partial class ProcedureEndpoints
                     if (s.Note && !mine.Any(x => x.Text.Length > 0)) return Bad("Add a comment to sign off.");
                 }
                 if (box != null) { ch.Comments.Add(box); ch.Log.Add((VerbOf(box), reff, "")); }
-                r.Steps.Add(new ProcStepState { Ref = reff, Status = s.Verify ? "signed" : "done", By = c.Me, At = DateTime.UtcNow, Values = values });
+                var forWho = who is { Guest: true } ? who : null; // the shift lead signing for a crew member without an app account (30 Dec)
+                if (forWho != null) values.Insert(0, new[] { "Signed for", $"{forWho.Name} (no app account){(forWho.Company.Length > 0 ? $", {forWho.Company}" : "")}" });
+                r.Steps.Add(new ProcStepState { Ref = reff, Status = s.Verify ? "signed" : "done", By = c.Me, For = forWho, At = DateTime.UtcNow, Values = values });
                 ch.Log.Add(("sign", reff, string.Join("; ", values.Select(x => $"{x[0]}: {x[1]}"))));
                 return null;
             });
@@ -722,6 +736,14 @@ public static partial class ProcedureEndpoints
             RunActAsync(ws, id, kind, req, db, access, http));
     }
 
+    /// <summary>someone on a crew without an app account: a name is needed; company and position, and phone, are optional</summary>
+    private static (ProcPersonDoc?, string?) Guest(GuestBody? g)
+    {
+        var name = Clean(g?.Name, 80);
+        if (name.Length < 2) return (null, "Give the full name of the person without an app account.");
+        return (new ProcPersonDoc { Name = name, Guest = true, Company = Clean(g?.Company, 100), Phone = Clean(g?.Phone, 40) }, null);
+    }
+
     /// <summary>Starts a run: people who can release or verify. The crew is the shift lead (who does the Supervisor steps and
     /// checks the others; never also Panel or Field) and one Panel and one Field operator where the procedure has their steps,
     /// each a member of the workspace allowed to sign off (being tagged for the role isn't needed). A start-up or commissioning procedure that has been closed out
@@ -744,9 +766,15 @@ public static partial class ProcedureEndpoints
 
         var members = await MembersAsync(db, ws);
         var crew = new Dictionary<string, ProcPersonDoc>();
-        string? Pick(string key, string role, string? email, bool needed)
+        string? Pick(string key, string role, string? email, bool needed, GuestBody? guest = null)
         {
             email = Clean(email, 200);
+            if (email.Length == 0 && guest != null && role != "super")
+            {
+                // someone without an app account (30 Dec): named on the crew; the shift lead signs their steps for them
+                var (gp, ge) = Guest(guest); if (ge != null) return ge;
+                crew[key] = gp!; return null;
+            }
             if (email.Length == 0) return needed ? (role == "super" ? "Choose the shift lead." : $"Choose the {RoleLabel[role]} operator.") : null;
             var m = members.FirstOrDefault(x => Same(x.Email, email));
             if (m == null) return $"{email} isn't a member of this workspace.";
@@ -758,16 +786,39 @@ public static partial class ProcedureEndpoints
         var b = req.Crew;
         if (Pick("lead", "super", b?.Lead, true) is { } e1) return Bad(e1);
         foreach (var role in new[] { "panel", "field" })
-            if (Pick(role, role, role == "panel" ? b?.Panel : b?.Field, p.Steps.Any(s => s.Role == role)) is { } e2) return Bad(e2);
-        if (new[] { "panel", "field" }.Any(k => crew.TryGetValue(k, out var x) && Same(x.Email, crew["lead"].Email)))
+            if (Pick(role, role, role == "panel" ? b?.Panel : b?.Field, p.Steps.Any(s => s.Role == role), role == "panel" ? b?.PanelGuest : b?.FieldGuest) is { } e2) return Bad(e2);
+        if (new[] { "panel", "field" }.Any(k => crew.TryGetValue(k, out var x) && !x.Guest && Same(x.Email, crew["lead"].Email)))
             return Bad("The shift lead checks the crew's steps, so can't also be the Panel or Field operator.");
         crew["super"] = crew["lead"];
+        // extra crew roles (30 Dec): the procedure's own, or added for this run; on the record only, members or people without an
+        // app account, any number per role
+        var roles = p.Overview?.CrewRoles ?? new();
+        var extra = new List<ProcExtraDoc>();
+        foreach (var x in (b?.Extra ?? Array.Empty<ExtraBody>()).Where(x => x != null).Take(60))
+        {
+            var asked = Clean(x.Role, 40);
+            var role = roles.FirstOrDefault(y => string.Equals(y, asked, StringComparison.OrdinalIgnoreCase)) ?? extra.Select(y => y.Role).FirstOrDefault(y => string.Equals(y, asked, StringComparison.OrdinalIgnoreCase)) ?? asked;
+            if (CrewRolesOf(new[] { role }) == null) return Bad(role.Length == 0 ? "Name the crew role." : $"{role} is one of the roles with steps, so it can't be added as an extra role.");
+            if (extra.Select(y => y.Role).Append(role).Distinct().Count() > 12) return Bad("A run can have at most 12 extra crew roles.");
+            ProcPersonDoc who;
+            var em = Clean(x.Email, 200);
+            if (em.Length > 0)
+            {
+                var m = members.FirstOrDefault(y => Same(y.Email, em));
+                if (m == null) return Bad($"{em} isn't a member of this workspace.");
+                who = new ProcPersonDoc { Name = m.Name, Email = m.Email, Pos = m.Pos };
+            }
+            else { var (gp, ge) = Guest(x.Guest); if (ge != null) return Bad(ge); who = gp!; }
+            if (extra.Any(y => y.Role == role && (who.Guest ? y.Person.Guest && string.Equals(y.Person.Name, who.Name, StringComparison.OrdinalIgnoreCase) : Same(y.Person.Email, who.Email))))
+                return Bad($"{who.Name} is already down as {role}.");
+            extra.Add(new ProcExtraDoc { Role = role, Person = who });
+        }
 
         var now = DateTime.UtcNow;
         var r = new ProcRun
         {
             Id = "run-" + Guid.NewGuid().ToString("N")[..16], WorkspaceId = ws, ProcedureId = p.Id, State = "running", StartedAt = now,
-            StartedBy = new ProcPersonDoc { Name = c.Name, Email = c.Email }, Crew = crew, Reason = reason, Version = 1, Live = p.Id,
+            StartedBy = new ProcPersonDoc { Name = c.Name, Email = c.Email }, Crew = crew, Extra = extra.Count > 0 ? extra : null, Reason = reason, Version = 1, Live = p.Id,
             Cids = cid.Length > 0 ? new() { cid } : new(),
         };
         try { await db.ProcRuns.InsertOneAsync(r); }
@@ -775,7 +826,9 @@ public static partial class ProcedureEndpoints
         {
             return Conflict("Someone started a run of this procedure at the same moment. The page has been refreshed.");
         }
-        await LogAsync(db, c, p, r.Id, "start", detail: string.Join("; ", new[] { reason.Length > 0 ? $"Reason: {reason}" : "", string.Join(", ", crew.Where(x => x.Key != "super").Select(x => $"{x.Key}: {x.Value.Email}")) }.Where(x => x.Length > 0)), at: now);
+        static string Who(ProcPersonDoc x) => x.Guest ? $"{x.Name} (no app account{(x.Company.Length > 0 ? $", {x.Company}" : "")})" : x.Email;
+        await LogAsync(db, c, p, r.Id, "start", detail: string.Join("; ", new[] { reason.Length > 0 ? $"Reason: {reason}" : "",
+            string.Join(", ", crew.Where(x => x.Key != "super").Select(x => $"{x.Key}: {Who(x.Value)}").Concat(extra.Select(x => $"{x.Role}: {Who(x.Person)}"))) }.Where(x => x.Length > 0)), at: now);
         await access.AuditAsync(http.User, ws, "proc.run.start", $"{p.Id}: {r.Id}");
         return Results.Ok(await DetailAsync(db, c, p, r));
     }
@@ -897,8 +950,11 @@ public static partial class ProcedureEndpoints
                 }
                 case "answer":
                 {
-                    if (!Reviewer(c, r)) return No(notLead);
                     var dv = r.Devs.FirstOrDefault(x => x.Ref == reff);
+                    // reported by the shift lead for someone without an app account: someone else on the crew who can verify answers it (30 Dec)
+                    var leadOwn = dv != null && Assignee(r, s) is { Guest: true } && IsMe(c, dv.By);
+                    if (leadOwn) return No("Someone else on the crew who can check steps answers this, because the shift lead reported it.");
+                    if (!(Reviewer(c, r) || (dv != null && Assignee(r, s) is { Guest: true } && c.Can("verify") && OnCrew(c, r)))) return No(notLead);
                     if (dv == null || dv.Status != "pending") return Conflict("That deviation has already been answered.");
                     if (req.Ok == true)
                     {
@@ -914,7 +970,9 @@ public static partial class ProcedureEndpoints
                 }
                 case "check":
                 {
-                    if (!Reviewer(c, r)) return No(notLead);
+                    // a step the shift lead signed for someone without an app account is checked by someone else on the crew who can verify (30 Dec)
+                    if (!(Reviewer(c, r) || (st?.For != null && c.Can("verify") && OnCrew(c, r))))
+                        return No(st?.For != null ? "Someone else on the crew who can check steps does this check, because the shift lead signed the step." : notLead);
                     if (r.State != "running") return Conflict("The run is paused. Checks can be confirmed once it is running.");
                     if (st?.Status != "signed") return Conflict($"{reff} isn't waiting for a check.");
                     if (IsMe(c, st.By)) return No("The independent check can't be done by the person who signed the step.");

@@ -214,10 +214,11 @@ public static partial class ProcedureEndpoints
         var comments = r == null ? new() : await db.ProcComments.Find(x => x.RunId == r.Id && !x.Deleted).SortBy(x => x.At).ToListAsync();
         var read = await db.ProcReads.Find(x => x.Id == ProcReadDoc.Key(p.Id, p.Rev, c.Email)).AnyAsync();
         var closed = await db.ProcRuns.Find(x => x.ProcedureId == p.Id && x.State == "closed_out").SortByDescending(x => x.ClosedAt).Project(x => x.ClosedAt).ToListAsync();
-        // who can be put on the crew: only worked out for someone about to start a run
+        // who can be put on the crew: only worked out for someone about to start a run. Every member of the workspace (30 Dec:
+        // nobody could be chosen while nobody was tagged); the step-role tags only put people first in the picker.
         var startable = p.Status == "approved" && (c.Can("release") || c.Can("verify")) && r?.State is not ("running" or "paused" or "complete");
-        var pick = !startable ? null : (await MembersAsync(db, c.Ws, withTest: c.Can("admin"))).Select(m => (m, t: tags.FirstOrDefault(t => Same(t.Email, m.Email)))).Where(x => x.t != null)
-            .Select(x => new { name = x.m.Name, email = x.m.Email, pos = x.m.Pos.Length > 0 ? x.m.Pos : null, roles = x.t!.Roles, perform = x.m.Perform, verify = x.m.Verify }).ToList();
+        var pick = !startable ? null : (await MembersAsync(db, c.Ws, withTest: c.Can("admin"))).Select(m => (m, t: tags.FirstOrDefault(t => Same(t.Email, m.Email))))
+            .Select(x => new { name = x.m.Name, email = x.m.Email, pos = x.m.Pos.Length > 0 ? x.m.Pos : null, roles = x.t?.Roles ?? new List<string>(), perform = x.m.Perform, verify = x.m.Verify }).ToList();
         return new
         {
             runInfo = new { once = IsOnceType(p.Type), closedRuns = closed.Count, lastClosedAt = closed.Count > 0 && closed[0] != null ? Utc(closed[0]) : null },
@@ -722,7 +723,7 @@ public static partial class ProcedureEndpoints
 
     /// <summary>Starts a run: people who can release or verify. The crew is the shift lead (who does the Supervisor steps and
     /// checks the others; never also Panel or Field) and one Panel and one Field operator where the procedure has their steps,
-    /// each tagged for that role and allowed to sign off. A start-up or commissioning procedure that has been closed out
+    /// each a member of the workspace allowed to sign off (being tagged for the role isn't needed). A start-up or commissioning procedure that has been closed out
     /// before needs a reason to run again. Only one run of a procedure can be going (or waiting to be closed out).</summary>
     private static async Task<IResult> StartAsync(string ws, string id, StartBody req, MongoStore db, AccessService access, HttpContext http)
     {
@@ -741,15 +742,13 @@ public static partial class ProcedureEndpoints
             return Bad($"This {p.Type.ToLowerInvariant()} procedure has been run before. Give a reason for running it again.");
 
         var members = await MembersAsync(db, ws);
-        var tags = await db.ProcPeople.Find(x => x.WorkspaceId == ws).ToListAsync();
-        bool Tagged(string email, string role) => tags.Any(t => Same(t.Email, email) && t.Roles.Contains(role));
         var crew = new Dictionary<string, ProcPersonDoc>();
         string? Pick(string key, string role, string? email, bool needed)
         {
             email = Clean(email, 200);
             if (email.Length == 0) return needed ? (role == "super" ? "Choose the shift lead." : $"Choose the {RoleLabel[role]} operator.") : null;
             var m = members.FirstOrDefault(x => Same(x.Email, email));
-            if (m == null || !Tagged(email, role)) return $"{m?.Name ?? email} isn't tagged {RoleLabel[role]} in this workspace.";
+            if (m == null) return $"{email} isn't a member of this workspace.";
             if (!m.Perform && (role != "super" || p.Steps.Any(s => s.Role == "super"))) return $"{m.Name} can't sign off steps.";
             if (role == "super" && !m.Verify) return $"{m.Name} can't check steps, so can't be the shift lead.";
             crew[key] = new ProcPersonDoc { Name = m.Name, Email = m.Email, Pos = m.Pos };

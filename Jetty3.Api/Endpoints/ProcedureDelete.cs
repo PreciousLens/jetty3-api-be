@@ -29,7 +29,7 @@ public static partial class ProcedureEndpoints
         }
         else if (p.Status is "approved" or "superseded")
         {
-            if (!c.Can("own")) return No("Only someone who owns procedures can delete an approved procedure.");
+            if (!c.Can("admin")) return No("Only an admin can delete an approved procedure."); // admins only (31 Dec)
             var r = await RunAsync(db, p.Id);
             if (r?.State is "running" or "paused") return Conflict("A run is going on this procedure. Close it out before deleting the procedure.");
             if (r?.State == "complete") return Conflict("Its last run is waiting to be closed out. Close it out before deleting the procedure.");

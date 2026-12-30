@@ -90,7 +90,8 @@ public static partial class ProcedureEndpoints
                     var need = CheckersFor(rules, p.Type);
                     var names = (req.Checkers ?? Array.Empty<string>()).Where(x => x != null).Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
                     if (names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Count) return Bad("Each checker must be a different person.");
-                    if (names.Count != need) return Bad(need == 1 ? "Choose one person to check it." : $"Choose {need} people to check it.");
+                    // a checker is optional (29 Dec): with none it goes live straight away; the company's number is the most that can be asked
+                    if (names.Count > Math.Max(need, 1)) return Bad(Math.Max(need, 1) == 1 ? "Choose at most one person to check it." : $"Choose at most {need} people to check it.");
                     var members = await MembersAsync(db, ws);
                     var who = new List<ProcPersonDoc>();
                     foreach (var e in names)

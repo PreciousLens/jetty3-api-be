@@ -411,6 +411,8 @@ public static partial class ProcedureEndpoints
                     openItems = p.OpenItems > 0 ? p.OpenItems : (int?)null, route = p.Route,
                     editedAt = p.EditedAt == null ? null : Utc(p.EditedAt), nextReview = p.NextReview.Length > 0 ? p.NextReview : null,
                     signedPdf = p.SignedPdf.Length > 0, prevRev = p.PrevRev.Length > 0 ? p.PrevRev : null,
+                    // the ⋯ menu's Signed PDF opens this file; Compare with Rev opens the revision this one replaced (29 Dec)
+                    pdfId = p.SignedPdf.Length > 0 ? p.SignedPdf : null, revOfId = p.RevOf.Length > 0 ? p.RevOf : null,
                     run = RunRow(p, runs.GetValueOrDefault(p.Id)),
                     revising = p.Status == "approved" && revising.TryGetValue(p.Id, out var rx) ? new { id = rx.Id, rev = rx.Rev } : null,
                 }),
@@ -427,7 +429,7 @@ public static partial class ProcedureEndpoints
         });
 
         g.MapPost("", (string ws, NewBody req, MongoStore db, AccessService access, HttpContext http) => CreateAsync(ws, req, db, access, http));
-        MapEditor(g); MapReview(g); MapTrack(g); MapGates(g); MapLibrary(g); MapRules(g); MapRevise(g); MapTech(g); MapLayouts(g); MapNotices(g); // the draft editor: GET /{id}/edit, PUT /{id}/content, POST /{id}/send (ProcedureEditor.cs)
+        MapEditor(g); MapReview(g); MapTrack(g); MapGates(g); MapLibrary(g); MapRules(g); MapRevise(g); MapDelete(g); MapWithdraw(g); MapTech(g); MapLayouts(g); MapNotices(g); // the draft editor: GET /{id}/edit, PUT /{id}/content, POST /{id}/send (ProcedureEditor.cs)
 
         g.MapGet("/{id}", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
         {

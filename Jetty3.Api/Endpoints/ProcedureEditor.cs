@@ -77,6 +77,10 @@ public static partial class ProcedureEndpoints
 
     /// <summary>the author (or someone who owns procedures) while it is a draft</summary>
     private static bool CanEdit(Ctx c, Procedure p) => p.Status == "draft" && c.Can("write") && (IsMe(c, p.Author) || c.Can("own"));
+    /// <summary>an imported approved document waiting for its checks can still be corrected against the signed copy by its
+    /// importer (or someone who owns procedures): it never goes to review or approval (29 Dec). A correction sends every check
+    /// already confirmed back to pending, so the checkers confirm the wording as it now is.</summary>
+    private static bool CanEditChecks(Ctx c, Procedure p) => p.Status == "waiting_for_checks" && p.Route == "approved" && c.Can("write") && (IsMe(c, p.Author) || c.Can("own"));
 
     /// <summary>"4" in 4.2; "" when the number has no chapter (1, 2, 3)</summary>
     private static string ChOf(string key) { var i = key.LastIndexOf('.'); return i > 0 ? key[..i] : ""; }
@@ -125,7 +129,7 @@ public static partial class ProcedureEndpoints
         var prevRev = p.RevOf.Length == 0 ? null : await db.Procedures.Find(x => x.Id == p.RevOf && x.WorkspaceId == p.WorkspaceId).Project(x => x.Rev).FirstOrDefaultAsync();
         return new
         {
-            me = Me(c), now = Utc(DateTime.UtcNow), canEdit = CanEdit(c, p),
+            me = Me(c), now = Utc(DateTime.UtcNow), canEdit = CanEdit(c, p) || CanEditChecks(c, p),
             proc = new
             {
                 id = p.Id, code = p.Code, title = p.Title, type = p.Type, rev = p.Rev, status = p.Status, route = p.Route,
@@ -214,9 +218,9 @@ public static partial class ProcedureEndpoints
         var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
         var p = await ProcAsync(db, c, id); if (p == null) return Gone();
         // the owner resolving edits in the full editor too (9.4ay gap 1); each edit is recorded, and approvers see them
-        var resolving = p.Status == "resolving";
-        if (p.Status != "draft" && !resolving) return Conflict("It has been sent on for review, so it can't be changed here any more.");
-        if (resolving ? !CanResolve(c, p) : !CanEdit(c, p)) return No($"Only {p.Author?.Name ?? "its author"} can change this draft.");
+        var resolving = p.Status == "resolving"; var checking = p.Status == "waiting_for_checks" && p.Route == "approved";
+        if (p.Status != "draft" && !resolving && !checking) return Conflict("It has been sent on for review, so it can't be changed here any more.");
+        if (resolving ? !CanResolve(c, p) : checking ? !CanEditChecks(c, p) : !CanEdit(c, p)) return No($"Only {p.Author?.Name ?? "its author"} can change this draft.");
         if (req.Version is not { } ver || req.Doc?.Sections == null) return Bad("The draft couldn't be read.");
         if (ver != p.Version) return Conflict("Someone else saved this draft while you were editing. Reload to see their changes.");
         var d = req.Doc;
@@ -254,6 +258,16 @@ public static partial class ProcedureEndpoints
             var F = Builders<Procedure>.Filter;
             filter = F.Eq(x => x.Id, p.Id) & F.Eq(x => x.Status, "resolving") & (ver == 0 ? F.Or(F.Eq("version", 0), F.Exists("version", false)) : F.Eq(x => x.Version, ver));
             if (edits.Count > 0) await LogAsync(db, c, p, "", "owner_edit", edits.Count == 1 ? edits[0].Ref : "", detail: string.Join(", ", edits.Select(e => (e.Ref.Length > 0 ? e.Ref + " " : "") + e.Field).Distinct().Take(20)));
+        }
+        if (checking)
+        {
+            var reset = p.Gates.Any(g => g.Kind == "person" && g.State == "confirmed");
+            var gates = p.Gates.Select(g => g.Kind == "person" ? new ProcGateDoc { Kind = g.Kind, Name = g.Name, Email = g.Email, State = "pending" } : g).ToList();
+            var first = gates.FirstOrDefault(g => g.Kind == "person");
+            up = up.Set(x => x.Gates, gates).Set(x => x.Checker, first == null ? null : new ProcPersonDoc { Name = first.Name, Email = first.Email });
+            var F = Builders<Procedure>.Filter;
+            filter = F.Eq(x => x.Id, p.Id) & F.Eq(x => x.Status, "waiting_for_checks") & (ver == 0 ? F.Or(F.Eq("version", 0), F.Exists("version", false)) : F.Eq(x => x.Version, ver));
+            if (reset) await LogAsync(db, c, p, "", "check_edit", detail: "corrected during checks: checks start again");
         }
         var res = await db.Procedures.UpdateOneAsync(filter, up);
         if (res.MatchedCount == 0) return Conflict(resolving ? "The procedure changed while you were editing (a change was accepted or rejected). Reload to see it." : "Someone else saved this draft while you were editing. Reload to see their changes.");

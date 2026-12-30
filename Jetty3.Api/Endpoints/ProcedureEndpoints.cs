@@ -234,6 +234,7 @@ public static partial class ProcedureEndpoints
             proc = new
             {
                 id = p.Id, code = p.Code, title = p.Title, rev = p.Rev, type = p.Type, status = p.Status, signedPdf = p.SignedPdf.Length > 0, route = p.Route,
+                pdfId = p.SignedPdf.Length > 0 ? p.SignedPdf : null, // the side panel's Signed copy (PDF) (30 Dec)
                 overviewNum = p.OverviewNum, num, sections = p.Sections.Select(x => new { key = x.Key, title = x.Title, id = SecId(x), no = x.No.Length > 0 ? x.No : null,
                     notes = (x.Notes ?? new()).Select(NoteJson), initLabel = x.InitLabel.Length > 0 ? x.InitLabel : null, finLabel = x.FinLabel.Length > 0 ? x.FinLabel : null }), steps = p.Steps.Select(Step),
                 overview = p.Overview == null ? null : new

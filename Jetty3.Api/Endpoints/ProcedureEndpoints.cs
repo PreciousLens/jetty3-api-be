@@ -173,7 +173,9 @@ public static partial class ProcedureEndpoints
         ? new { name = x.Name, email = "", pos = x.Pos.Length > 0 ? x.Pos : null, guest = true, company = x.Company.Length > 0 ? x.Company : null, phone = x.Phone.Length > 0 ? x.Phone : null }
         : x.Pos.Length > 0 ? new { name = x.Name, email = x.Email, pos = x.Pos } : new { name = x.Name, email = x.Email };
 
-    private static object Me(Ctx c) => new { email = c.Email, name = c.Name, perms = c.Perms.OrderBy(x => x).ToList(), stepRoles = c.StepRoles.Select(x => RoleLabel.GetValueOrDefault(x, x)).ToList() };
+    private static object Me(Ctx c) => new { email = c.Email, name = c.Name, perms = c.Perms.OrderBy(x => x).ToList(), stepRoles = c.StepRoles.Select(x => RoleLabel.GetValueOrDefault(x, x)).ToList(), manage = Manager(c) };
+    /// <summary>an administrator or the workspace owner: may sign off any step of a run for the person it is assigned to (31 Dec)</summary>
+    private static bool Manager(Ctx c) => WsRoles.CanManage(c.Role);
 
     private static object Cfg(string scope) => new
     {
@@ -586,7 +588,9 @@ public static partial class ProcedureEndpoints
             return await ChangeRunAsync(db, c, p, req.RunId, req.Cid, async (r, ch) =>
             {
                 var who = Assignee(r, s);
-                if (!Assigned(c, r, s)) return No($"Only {who?.Name ?? "the assigned operator"} can sign off {reff}.");
+                // an administrator or the workspace owner may sign for the assigned person, on the record as such (31 Dec)
+                var behalf = !Assigned(c, r, s) && Manager(c) && who != null && !IsMe(c, who);
+                if (!Assigned(c, r, s) && !behalf) return No($"Only {who?.Name ?? "the assigned operator"} can sign off {reff}.");
                 if (r.State != "running") return Conflict($"The run is {r.State.Replace('_', ' ')}. Steps can be signed off once it is running.");
                 var st = StateOf(r, reff);
                 if (st != null) return Conflict(st.Status == "on_hold" ? $"{reff} is on hold." : $"{reff} was already signed off by {st.By?.Name} at {Hhmm(st.At)}.");
@@ -622,8 +626,9 @@ public static partial class ProcedureEndpoints
                     if (s.Note && !mine.Any(x => x.Text.Length > 0)) return Bad("Add a comment to sign off.");
                 }
                 if (box != null) { ch.Comments.Add(box); ch.Log.Add((VerbOf(box), reff, "")); }
-                var forWho = who is { Guest: true } ? who : null; // the shift lead signing for a crew member without an app account (30 Dec)
-                if (forWho != null) values.Insert(0, new[] { "Signed for", $"{forWho.Name} (no app account){(forWho.Company.Length > 0 ? $", {forWho.Company}" : "")}" });
+                var forWho = who is { Guest: true } || behalf ? who : null; // the shift lead for a crew member without an app account (30 Dec); an admin or owner for anyone (31 Dec)
+                if (forWho != null) values.Insert(0, new[] { "Signed for", behalf ? $"{forWho.Name} ({RoleLabel.GetValueOrDefault(s.Role, s.Role)}), by {c.Name} ({(c.Role == WsRoles.Owner ? "workspace owner" : "admin")})"
+                    : $"{forWho.Name} (no app account){(forWho.Company.Length > 0 ? $", {forWho.Company}" : "")}" });
                 r.Steps.Add(new ProcStepState { Ref = reff, Status = s.Verify ? "signed" : "done", By = c.Me, For = forWho, At = DateTime.UtcNow, Values = values });
                 ch.Log.Add(("sign", reff, string.Join("; ", values.Select(x => $"{x[0]}: {x[1]}"))));
                 return null;

@@ -67,12 +67,11 @@ public static partial class ProcedureEndpoints
         {
             if (!c.Can("admin")) return No("Only an admin can delete an approved procedure."); // admins only (31 Dec)
             var r = await RunAsync(db, p.Id);
-            if (r?.State is "running" or "paused") return Conflict("A run is going on this procedure. Close it out before deleting the procedure.");
-            if (r?.State == "complete") return Conflict("Its last run is waiting to be closed out. Close it out before deleting the procedure.");
+            // a run going or not closed out no longer blocks it (31 Dec): it stops with the procedure (sign-offs need the procedure), and comes back with it on restore
             var rev = await db.Procedures.Find(x => x.WorkspaceId == ws && x.RevOf == p.Id && !x.Deleted && x.Status != "approved" && x.Status != "superseded")
                 .Project(x => x.Rev).FirstOrDefaultAsync();
             if (rev != null) return Conflict($"Rev {rev} of this procedure is being written. Delete that draft first.");
-            detail = $"{p.Status} Rev {p.Rev}";
+            detail = $"{p.Status} Rev {p.Rev}" + (r?.State is "running" or "paused" ? ", with a run going" : r?.State == "complete" ? ", run not closed out" : "");
         }
         else return Conflict("This procedure is out for review, approval or checks. Withdraw it first, then delete the draft.");
         // only while it still has the status checked above and is not already deleted, so a send at the same moment wins

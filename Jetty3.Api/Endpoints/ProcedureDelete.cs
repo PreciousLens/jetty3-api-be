@@ -14,6 +14,42 @@ public static partial class ProcedureEndpoints
     private static void MapDelete(RouteGroupBuilder g)
     {
         g.MapDelete("/{id}", (string ws, string id, MongoStore db, AccessService access, HttpContext http) => DeleteAsync(ws, id, db, access, http));
+        g.MapPost("/{id}/restore", (string ws, string id, MongoStore db, AccessService access, HttpContext http) => RestoreAsync(ws, id, db, access, http));
+    }
+
+    /// <summary>Undo a delete (31 Dec). POST /{id}/restore puts a deleted procedure back in the list, with the same rights as deleting it:
+    /// a draft by its author or someone who owns procedures, an approved or superseded one by an admin. Refused when the list has moved on
+    /// since: another draft of the same revision is being written, or another approved copy with the same number is in the list.</summary>
+    private static async Task<IResult> RestoreAsync(string ws, string id, MongoStore db, AccessService access, HttpContext http)
+    {
+        var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
+        var p = await db.Procedures.Find(x => x.Id == id && x.WorkspaceId == ws && x.Deleted).FirstOrDefaultAsync();
+        if (p == null || !(c.Docs || p.Status == "approved")) return Gone("There is no deleted procedure to put back.");
+        if (p.Status == "draft")
+        {
+            if (!c.Can("write") || !(Same(p.Author?.Email ?? p.CreatedBy, c.Email) || c.Can("own")))
+                return No("Only the author, or someone who owns procedures, can put this draft back.");
+            if (p.RevOf.Length > 0)
+            {
+                var rev = await db.Procedures.Find(x => x.WorkspaceId == ws && x.RevOf == p.RevOf && x.Id != p.Id && !x.Deleted && x.Status != "approved" && x.Status != "superseded")
+                    .Project(x => x.Rev).FirstOrDefaultAsync();
+                if (rev != null) return Conflict($"Rev {rev} of this procedure is being written now. Delete that draft first to put this one back.");
+            }
+        }
+        else if (p.Status is "approved" or "superseded")
+        {
+            if (!c.Can("admin")) return No("Only an admin can put an approved procedure back.");
+            if (p.Status == "approved" && p.Code.Length > 0 && await db.Procedures.Find(x => x.WorkspaceId == ws && x.Code == p.Code && x.Id != p.Id && !x.Deleted && x.Status == "approved").AnyAsync())
+                return Conflict($"Another approved copy of {p.Code} is in the list now. Delete it first to put this one back.");
+        }
+        else return Conflict("This procedure can't be put back.");
+        var u = await db.Procedures.UpdateOneAsync(x => x.Id == p.Id && x.WorkspaceId == ws && x.Deleted,
+            Builders<Procedure>.Update.Set(x => x.Deleted, false).Set(x => x.EditedAt, DateTime.UtcNow));
+        if (u.ModifiedCount == 0) return Conflict("This procedure changed while you were putting it back. Reload the list.");
+        var detail = p.Status == "draft" ? (p.RevOf.Length > 0 ? $"Rev {p.Rev} draft" : "draft") : $"{p.Status} Rev {p.Rev}";
+        await LogAsync(db, c, p, "", "restore", detail: detail);
+        await access.AuditAsync(http.User, ws, "proc.restore", $"{p.Id}: {p.Title} ({detail})");
+        return Results.NoContent();
     }
 
     private static async Task<IResult> DeleteAsync(string ws, string id, MongoStore db, AccessService access, HttpContext http)

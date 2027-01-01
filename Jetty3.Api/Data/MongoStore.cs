@@ -29,6 +29,8 @@ public sealed class MongoStore
     public IMongoCollection<NotificationLog> NotifyLog => _db.GetCollection<NotificationLog>("notificationLog");
     public IMongoCollection<DryCheck> DryChecks => _db.GetCollection<DryCheck>("dryRunChecks");
     public IMongoCollection<DryEvent> DryEvents => _db.GetCollection<DryEvent>("dryRunEvents");
+    public IMongoCollection<SpadeItem> SpadeItems => _db.GetCollection<SpadeItem>("spadeItems");
+    public IMongoCollection<SpadeEvent> SpadeEvents => _db.GetCollection<SpadeEvent>("spadeEvents");
     public IMongoCollection<Procedure> Procedures => _db.GetCollection<Procedure>("procedures");
     public IMongoCollection<ProcRun> ProcRuns => _db.GetCollection<ProcRun>("procRuns");
     public IMongoCollection<ProcCommentDoc> ProcComments => _db.GetCollection<ProcCommentDoc>("procComments");

@@ -17,6 +17,17 @@ public class SpadeStage
     [BsonElement("verAdmin")] public bool VerAdmin { get; set; }
 }
 
+/// <summary>Where an item is circled on the marked-up P&amp;ID (1 Jan): a PDF uploaded through the tab, the page (from 1) and the
+/// circle, in PDF points as the file gives them (x0, y0, x1, y1; y up from the bottom of the unrotated page). The screen finds these
+/// itself from the mark-up's callouts; an administrator can also set or clear one item's.</summary>
+public class SpadeMark
+{
+    [BsonElement("file")] public string File { get; set; } = "";
+    [BsonElement("name")] public string Name { get; set; } = "";
+    [BsonElement("page")] public int Page { get; set; }
+    [BsonElement("rect")] public double[] Rect { get; set; } = Array.Empty<double>();
+}
+
 public class SpadeLink
 {
     [BsonElement("name")] public string Name { get; set; } = "";
@@ -53,6 +64,8 @@ public class SpadeItem
     /// <summary>the positions of a Post-Startup entry (after first loading); null on a Pre-Startup entry</summary>
     [BsonElement("pl")] public SpadeStage? Pl { get; set; }
     [BsonElement("links")] public List<SpadeLink> Links { get; set; } = new();
+    /// <summary>where it is circled on the marked-up P&amp;ID; null = not located</summary>
+    [BsonElement("mark"), BsonIgnoreIfNull] public SpadeMark? Mark { get; set; }
     [BsonElement("deleted")] public bool Deleted { get; set; }
     [BsonElement("createdAt")] public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     [BsonElement("createdBy")] public string CreatedBy { get; set; } = "";

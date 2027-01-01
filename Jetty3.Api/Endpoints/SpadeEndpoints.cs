@@ -28,6 +28,8 @@ public static class SpadeEndpoints
     public record VerifyRequest(string? Stage);
     public record CommentRequest(string? Text, string[]? Files);
     public record ImportRequest(ItemRequest[]? Items);
+    public record MarkRow(string? Id, int? Page, double[]? Rect);
+    public record MarksRequest(string? File, MarkRow[]? Marks);
 
     private const int MaxRef = 40, MaxShort = 120, MaxLoc = 300, MaxNotes = 4000, MaxComment = 4000, MaxFiles = 6, MaxLinks = 20, MaxImport = 2000;
     private const long MaxFileBytes = 15L * 1024 * 1024;
@@ -103,6 +105,7 @@ public static class SpadeEndpoints
         id = k.Id, @ref = k.Ref, stage = StageKey(k), type = k.Type, line = k.Line, loc = k.Location, pefs = k.Pefs, tie = k.TieIn, tieD = k.TieInDesc,
         ins = k.Insulation, swing = k.SwingBack, notes = k.Notes, owner = k.Owner, ownerName = k.OwnerName,
         su = StageDto(k, k.Su), pl = k.Pl == null ? null : StageDto(k, k.Pl), links = k.Links.Select(l => new { name = l.Name, url = l.Url }),
+        mark = k.Mark == null ? null : new { file = k.Mark.File, name = k.Mark.Name, page = k.Mark.Page, rect = k.Mark.Rect },
     };
     private static object Dto(SpadeEvent e) => new
     {
@@ -398,6 +401,47 @@ public static class SpadeEndpoints
             }
             await access.AuditAsync(http.User, ws, "spades.import", $"{adds.Count} added, {edits.Count} updated");
             return Results.Ok(new { added = adds.Count, updated = edits.Count, unchanged = rows.Length - adds.Count - edits.Count });
+        });
+
+        // the marked-up P&ID (1 Jan): where each item is circled on a PDF of the P&IDs uploaded through /files. The screen reads the PDF
+        // and finds each callout's circle; this keeps, per item, the file, the page and the circle (PDF points). A row with no page clears
+        // that item's location. Administrators only; each change is in the item's history.
+        g.MapPost("/marks", async (string ws, MarksRequest req, MongoStore db, AccessService access, HttpContext http) =>
+        {
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can say where items are on the P&ID");
+            var rows = req.Marks ?? Array.Empty<MarkRow>();
+            if (rows.Length == 0) return Bad("Nothing to save");
+            if (rows.Length > MaxImport) return Bad($"Up to {MaxImport} items at a time");
+            string fileId = (req.File ?? "").Trim(), fileName = "";
+            if (rows.Any(r => (r.Page ?? 0) > 0))
+            {
+                var f = fileId.Length == 0 ? null : await db.Files.Find(x => x.Id == fileId).Project(x => new { x.FileName, x.ContentType }).FirstOrDefaultAsync();
+                if (f == null) return Bad("Upload the marked-up PDF first");
+                if (f.ContentType != "application/pdf" && !f.FileName.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) return Bad("The mark-up has to be a PDF");
+                fileName = Clean(f.FileName, 200);
+            }
+            foreach (var r in rows)
+            {
+                if (string.IsNullOrWhiteSpace(r.Id)) return Bad("Each row needs the item's id");
+                if ((r.Page ?? 0) <= 0) continue;
+                if (r.Page > 5000 || r.Rect == null || r.Rect.Length != 4 || r.Rect.Any(v => double.IsNaN(v) || double.IsInfinity(v) || Math.Abs(v) > 1e6)
+                    || r.Rect[2] <= r.Rect[0] || r.Rect[3] <= r.Rect[1]) return Bad("A location needs a page and a circle (x0, y0, x1, y1)");
+            }
+            var ids = rows.Select(r => r.Id!.Trim()).Distinct().ToList();
+            var items = await db.SpadeItems.Find(x => x.WorkspaceId == ws && !x.Deleted && ids.Contains(x.Id)).ToListAsync();
+            var changed = new List<SpadeItem>(); var evs = new List<SpadeEvent>();
+            foreach (var r in rows)
+            {
+                var k = items.FirstOrDefault(x => x.Id == r.Id!.Trim()); if (k == null || changed.Contains(k)) continue;
+                var m = (r.Page ?? 0) > 0 ? new SpadeMark { File = fileId, Name = fileName, Page = r.Page!.Value, Rect = r.Rect!.Select(v => Math.Round(v, 1)).ToArray() } : null;
+                if (m == null ? k.Mark == null : k.Mark != null && k.Mark.File == m.File && k.Mark.Page == m.Page && k.Mark.Rect.SequenceEqual(m.Rect)) continue;
+                k.Mark = m;
+                await db.SpadeItems.UpdateOneAsync(x => x.Id == k.Id, Builders<SpadeItem>.Update.Set(x => x.Mark, m));
+                evs.Add(await LogAsync(db, ws, k.Id, c, "sys", m == null ? $"Location on the P&ID mark-up removed by {c.Name}" : $"Located on the P&ID mark-up ({m.Name}, page {m.Page}) by {c.Name}"));
+                changed.Add(k);
+            }
+            if (changed.Count > 0) await access.AuditAsync(http.User, ws, "spades.marks", $"{changed.Count} located on the P&ID mark-up");
+            return Results.Ok(new { items = changed.Select(Dto), events = evs.Select(Dto) });
         });
 
         // delete keeps the record (deleted = true) so Undo can bring it back

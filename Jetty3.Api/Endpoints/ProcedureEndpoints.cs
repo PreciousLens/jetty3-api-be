@@ -119,7 +119,7 @@ public static partial class ProcedureEndpoints
         var email = user.Email();
         var perms = TestAccounts.PermsFor(email) ?? await PermsAsync(db, role, ws);
         if (!perms.Contains("see")) return null;
-        var me = await db.Users.Find(x => x.Email == email).Project(x => new { x.DisplayName }).FirstOrDefaultAsync();
+        var me = await access.CachedUserAsync(email); // already read for the access check
         var (dirName, _) = PersonName.Tidy(me?.DisplayName);
         var name = dirName.Length > 0 ? dirName : PersonName.Tidy(user.DisplayName()).Name;
         if (name.Length == 0 || name.Contains('@')) name = AccessEndpoints.NameFromEmail(email);

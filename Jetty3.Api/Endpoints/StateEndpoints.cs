@@ -26,8 +26,8 @@ public static class StateEndpoints
 
         g.MapGet("/version", async (MongoStore db) =>
         {
-            var s = await db.GetAppStateAsync();
-            return s == null ? Results.NotFound() : Results.Ok(new { version = s.Version, updatedAt = s.UpdatedAt, updatedBy = s.UpdatedBy });
+            var s = await db.GetAppStateVersionAsync(); // the version only, not the whole document (1 Jan, speed)
+            return s is not { } v ? Results.NotFound() : Results.Ok(new { version = v.Version, updatedAt = v.UpdatedAt, updatedBy = v.UpdatedBy });
         });
 
         g.MapPut("", async (SaveRequest req, bool? force, MongoStore db, AccessService access, HttpContext http, IConfiguration cfg, NotifyQueue notify, ILoggerFactory lf) =>

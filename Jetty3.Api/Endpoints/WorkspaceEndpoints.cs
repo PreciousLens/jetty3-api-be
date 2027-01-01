@@ -157,7 +157,7 @@ public static class WorkspaceEndpoints
         g.MapGet("/{id}/state/version", async (string id, MongoStore db, AccessService access, HttpContext http) =>
         {
             if (!await access.CanReadAsync(http.User, id)) return Results.Json(new { message = "Not allowed" }, statusCode: 403);
-            var s = await db.WsStates.Find(x => x.WorkspaceId == id).FirstOrDefaultAsync();
+            var s = await db.WsStates.Find(x => x.WorkspaceId == id).Project(x => new { x.Version, x.UpdatedAt, x.UpdatedBy }).FirstOrDefaultAsync(); // not the document
             return Results.Ok(s == null ? new { version = 0, updatedAt = DateTime.MinValue, updatedBy = "" } : new { version = s.Version, updatedAt = s.UpdatedAt, updatedBy = s.UpdatedBy });
         });
 

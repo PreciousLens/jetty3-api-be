@@ -115,7 +115,8 @@ builder.Services.Configure<ForwardedHeadersOptions>(o =>
 });
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o => o.MultipartBodyLengthLimit = cfg.GetValue("Files:MaxMB", 25) * 1024L * 1024L);
 builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = Math.Max(cfg.GetValue("State:MaxDocumentMB", 25), cfg.GetValue("Files:MaxMB", 25)) * 1024L * 1024L + 1_000_000);
-builder.Services.AddCors(o => o.AddPolicy("dev", p => p.WithOrigins(cfg.GetSection("Cors:Origins").Get<string[]>() ?? Array.Empty<string>()).AllowAnyHeader().AllowAnyMethod()));
+builder.Services.AddCors(o => o.AddPolicy("dev", p => p.WithOrigins(cfg.GetSection("Cors:Origins").Get<string[]>() ?? Array.Empty<string>()).AllowAnyHeader().AllowAnyMethod()
+    .SetPreflightMaxAge(TimeSpan.FromHours(2)))); // browsers keep the answer to the pre-check, so each call is one trip, not two (1 Jan, speed)
 builder.Services.AddHttpClient("cas", c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddProblemDetails();
 

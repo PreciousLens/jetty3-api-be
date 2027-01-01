@@ -77,7 +77,10 @@ public static class Modules
 public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessService> log)
 {
     private static readonly PasswordHasher<AppUser> Hasher = new();
-    private readonly Dictionary<string, AppUser?> _users = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, AppUser?> _users = new(); // /api/me reads it from two tasks at once
+    /// <summary>Configured administrators already confirmed as administrators since the server started: checked once, not on
+    /// every request (1 Jan, speed). The start-up sync (RbacSetup) sets them too.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> ConfirmedAdmins = new(StringComparer.OrdinalIgnoreCase);
 
     public static string Domain(string email) { var i = email.LastIndexOf('@'); return i < 0 ? "" : email[(i + 1)..]; }
     public static bool DomainMatches(string email, string domainsCsv)
@@ -93,6 +96,9 @@ public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessServ
         u = await db.Users.Find(x => x.Email == email).FirstOrDefaultAsync();
         _users[email] = u; return u;
     }
+
+    /// <summary>The person's directory row, read once per request (shared with the access checks).</summary>
+    public Task<AppUser?> CachedUserAsync(string email) => UserAsync(email);
 
     public async Task<bool> IsAdminAsync(ClaimsPrincipal user)
     {
@@ -170,8 +176,9 @@ public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessServ
 
         foreach (var initial in admins)
         {
+            if (ConfirmedAdmins.ContainsKey(initial)) continue;
             var existing = await db.Users.Find(x => x.Email == initial).FirstOrDefaultAsync();
-            if (existing is { IsAdmin: true }) continue;
+            if (existing is { IsAdmin: true }) { ConfirmedAdmins[initial] = true; continue; }
             if (existing != null)
             {
                 existing.IsAdmin = true;
@@ -179,7 +186,8 @@ public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessServ
             }
             else
                 await db.UpsertUserAsync(new AppUser { Email = initial, IsAdmin = true, Role = Roles.Owner, CreatedBy = "system" });
-            _users.Remove(initial);
+            _users.TryRemove(initial, out _);
+            ConfirmedAdmins[initial] = true;
             log.LogWarning("Administrator set to {Admin}", initial);
         }
     }
@@ -245,7 +253,7 @@ public class AccessService(MongoStore db, IConfiguration cfg, ILogger<AccessServ
             { u.LastSeenAt = DateTime.UtcNow; changed = true; }
             if (changed) await db.UpsertUserAsync(u);
         }
-        _users.Remove(email);
+        _users.TryRemove(email, out _);
         if (makeAdmin) log.LogInformation("SSO directory sync: {Email} isAdmin={Admin} dept={Dept} ref={Ref}", email, makeAdmin, dept, refI);
     }
 

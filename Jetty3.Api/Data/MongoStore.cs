@@ -69,6 +69,20 @@ public sealed class MongoStore
             Builders<AuditEntry>.IndexKeys.Descending(x => x.At)), cancellationToken: ct);
         await AccessRequests.Indexes.CreateOneAsync(new CreateIndexModel<AccessRequest>(
             Builders<AccessRequest>.IndexKeys.Ascending(x => x.Email)), cancellationToken: ct);
+        // the lookups behind nearly every request's access check, and the Procedures comments and review copies (1 Jan, speed).
+        // Each on its own: one that can't be made is logged and skipped, never stops the server starting.
+        await TryIndex(Permissions, Builders<RolePermission>.IndexKeys.Ascending(x => x.Role).Ascending(x => x.Scope).Ascending(x => x.Permission), ct);
+        await TryIndex(Members, Builders<WorkspaceMember>.IndexKeys.Ascending(x => x.WorkspaceId).Ascending(x => x.Role), ct);
+        await TryIndex(Modules, Builders<WorkspaceModule>.IndexKeys.Ascending(x => x.WorkspaceId), ct);
+        await TryIndex(Users, Builders<AppUser>.IndexKeys.Ascending(x => x.IsAdmin), ct);
+        await TryIndex(ProcComments, Builders<ProcCommentDoc>.IndexKeys.Ascending(x => x.ProcedureId), ct);
+        await TryIndex(ProcReviewCopies, Builders<ProcReviewCopy>.IndexKeys.Ascending(x => x.ProcedureId), ct);
+    }
+
+    private static async Task TryIndex<T>(IMongoCollection<T> c, IndexKeysDefinition<T> keys, CancellationToken ct)
+    {
+        try { await c.Indexes.CreateOneAsync(new CreateIndexModel<T>(keys), cancellationToken: ct); }
+        catch (Exception e) { Console.Error.WriteLine($"Index on {c.CollectionNamespace.CollectionName} skipped: {e.Message}"); }
     }
 
     public async Task<long> NextIdAsync(string name, CancellationToken ct = default)
@@ -79,6 +93,15 @@ public sealed class MongoStore
             Builders<SeqCounter>.Update.Inc(x => x.Seq, 1L),
             opts, ct);
         return doc.Seq;
+    }
+
+    /// <summary>Only the version, when and by whom: what the 30-second check needs, without reading the document (1 Jan, speed).</summary>
+    public async Task<(int Version, DateTime UpdatedAt, string UpdatedBy)?> GetAppStateVersionAsync(CancellationToken ct = default)
+    {
+        var raw = await _db.GetCollection<BsonDocument>("appState").Find(Builders<BsonDocument>.Filter.Eq("_id", 1))
+            .Project(Builders<BsonDocument>.Projection.Include("version").Include("updatedAt").Include("updatedBy")).FirstOrDefaultAsync(ct);
+        if (raw == null) return null;
+        return (raw.GetValue("version", 1).ToInt32(), raw.GetValue("updatedAt", DateTime.UtcNow).ToUniversalTime(), raw.GetValue("updatedBy", "").AsString);
     }
 
     /// <summary>Load Jetty 3 app state; migrates legacy seed shape ({ data: object }) to { json: string }.</summary>

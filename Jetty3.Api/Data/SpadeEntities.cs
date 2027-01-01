@@ -23,8 +23,10 @@ public class SpadeLink
     [BsonElement("url")] public string Url { get; set; } = "";
 }
 
-/// <summary>Spades and Blinds tab: one red spade, spade or spectacle blind. Kept in its own collection (spadeItems), not in the
-/// workspace document, so owners can update their items at the same time. Only red spades have a tie-in number.</summary>
+/// <summary>Spades and Blinds tab: one red spade, spade or spectacle blind at one stage. Kept in its own collection (spadeItems), not in the
+/// workspace document, so owners can update their items at the same time. Only red spades have a tie-in number.
+/// Each entry is Pre-Startup or Post-Startup, never both (1 Jan): the same reference can be in both lists as two separate entries,
+/// each with its own details, positions, comments and files. Its positions are in Su (Pre-Startup) or Pl (Post-Startup).</summary>
 public class SpadeItem
 {
     [BsonId] public string Id { get; set; } = "";
@@ -43,8 +45,12 @@ public class SpadeItem
     /// <summary>email of the one person accountable for it ("" = nobody yet)</summary>
     [BsonElement("owner")] public string Owner { get; set; } = "";
     [BsonElement("ownerName")] public string OwnerName { get; set; } = "";
+    /// <summary>"su" Pre-Startup or "pl" Post-Startup. "" = saved before 1 Jan: Post-Startup if it only has Pl positions, otherwise Pre-Startup
+    /// (SpadeEndpoints.StageKey)</summary>
+    [BsonElement("stage")] public string Stage { get; set; } = "";
+    /// <summary>the positions of a Pre-Startup entry</summary>
     [BsonElement("su")] public SpadeStage Su { get; set; } = new();
-    /// <summary>after first loading; null = nothing changes for this item then</summary>
+    /// <summary>the positions of a Post-Startup entry (after first loading); null on a Pre-Startup entry</summary>
     [BsonElement("pl")] public SpadeStage? Pl { get; set; }
     [BsonElement("links")] public List<SpadeLink> Links { get; set; } = new();
     [BsonElement("deleted")] public bool Deleted { get; set; }

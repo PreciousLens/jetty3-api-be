@@ -12,7 +12,9 @@ namespace Jetty3.Api.Endpoints;
 ///   everyone who can open it: see the list, comment, attach files
 ///   the item's owner: change its field position and verify it (they confirm they saw it in the field)
 ///   administrators: all of that on any item, plus add, edit, import, delete and restore items, pick the owner and the required positions.
-/// Changing a required or field position clears the verification. A new owner has to verify again (the list shows "Re-verify").</summary>
+/// Changing a required or field position clears the verification. A new owner has to verify again (the list shows "Re-verify").
+/// Each entry is Pre-Startup or Post-Startup (1 Jan): a reference is unique within its stage, and the same reference in both is two
+/// separate entries. The screen calls the owner "To be verified by".</summary>
 public static class SpadeEndpoints
 {
     public static readonly string[] Types = { "Red spade", "Spade", "Spectacle blind" };
@@ -21,7 +23,7 @@ public static class SpadeEndpoints
     public record StageRequest(string? Req, string? Field);
     public record LinkRequest(string? Name, string? Url);
     public record ItemRequest(string? Ref, string? Type, string? Line, string? Loc, string? Pefs, string? Tie, string? TieD, string? Ins,
-        bool? Swing, string? Notes, string? Owner, StageRequest? Su, StageRequest? Pl, bool? NoPl, LinkRequest[]? Links);
+        bool? Swing, string? Notes, string? Owner, StageRequest? Su, StageRequest? Pl, bool? NoPl, LinkRequest[]? Links, string? Stage = null);
     public record FieldRequest(string? Stage, string? Field, bool? Verify);
     public record VerifyRequest(string? Stage);
     public record CommentRequest(string? Text, string[]? Files);
@@ -70,13 +72,35 @@ public static class SpadeEndpoints
     public static string StatusOf(SpadeItem k, SpadeStage s) =>
         s.Req != s.Field ? "gap" : s.VerBy.Length == 0 ? "unverified" : (s.VerAdmin || Same(s.VerBy, k.Owner)) ? "verified" : "reverify";
 
+    /// <summary>"su" Pre-Startup or "pl" Post-Startup. An entry saved before 1 Jan has no stage: Post-Startup if it only has
+    /// Post-Startup positions, otherwise Pre-Startup.</summary>
+    public static string StageKey(SpadeItem k) =>
+        k.Stage is "su" or "pl" ? k.Stage : k.Pl != null && k.Su.Req.Length == 0 && k.Su.Field.Length == 0 ? "pl" : "su";
+    /// <summary>the entry's positions (Su for Pre-Startup, Pl for Post-Startup)</summary>
+    private static SpadeStage PosOf(SpadeItem k) => StageKey(k) == "pl" ? (k.Pl ??= new SpadeStage()) : k.Su;
+    public static string StageLabel(string key) => key == "pl" ? "Post-Startup" : "Pre-Startup";
+    /// <summary>a stage as sent: su/pl, or the names (Pre-Startup, Post-Startup, pre, post). null = not one of them</summary>
+    private static string? StageIn(string? v)
+    {
+        var t = Regex.Replace((v ?? "").Trim().ToLowerInvariant(), @"[\s_-]", "");
+        return t is "su" or "pre" or "prestartup" or "startup" ? "su" : t is "pl" or "post" or "poststartup" or "afterfirstloading" ? "pl" : null;
+    }
+    /// <summary>the stage of a new entry: the one it names, or Post-Startup when only Post-Startup positions come with it</summary>
+    private static string? StageOfNew(ItemRequest r) => r.Stage != null ? StageIn(r.Stage) : r.Su == null && r.Pl != null ? "pl" : "su";
+    /// <summary>another entry with this reference in this stage</summary>
+    private static async Task<bool> TakenAsync(MongoStore db, string ws, string reff, string stage, string? notId)
+    {
+        var same = await db.SpadeItems.Find(x => x.WorkspaceId == ws && !x.Deleted && x.Ref == reff).ToListAsync();
+        return same.Any(x => x.Id != notId && StageKey(x) == stage);
+    }
+
     private static object StageDto(SpadeItem k, SpadeStage? s) => s == null ? null! : new
     {
         req = s.Req, field = s.Field, verBy = s.VerName, verAt = s.VerAt, verAdmin = s.VerAdmin, verOwner = Same(s.VerBy, k.Owner),
     };
     private static object Dto(SpadeItem k) => new
     {
-        id = k.Id, @ref = k.Ref, type = k.Type, line = k.Line, loc = k.Location, pefs = k.Pefs, tie = k.TieIn, tieD = k.TieInDesc,
+        id = k.Id, @ref = k.Ref, stage = StageKey(k), type = k.Type, line = k.Line, loc = k.Location, pefs = k.Pefs, tie = k.TieIn, tieD = k.TieInDesc,
         ins = k.Insulation, swing = k.SwingBack, notes = k.Notes, owner = k.Owner, ownerName = k.OwnerName,
         su = StageDto(k, k.Su), pl = k.Pl == null ? null : StageDto(k, k.Pl), links = k.Links.Select(l => new { name = l.Name, url = l.Url }),
     };
@@ -155,8 +179,6 @@ public static class SpadeEndpoints
     /// <summary>a history line: "… by {by}: …" puts the name before the colon; otherwise it goes at the end</summary>
     private static string By(string note, string name) => note.Contains("{by}") ? note.Replace("{by}", name) : $"{note} by {name}";
 
-    private static SpadeStage? StageOf(SpadeItem k, string? stage) => stage == "pl" ? k.Pl : stage == "su" ? k.Su : null;
-    private static string StageName(string stage) => stage == "pl" ? "After first loading: " : "";
 
     /// <summary>Applies an add, edit or import row to an item. Returns an error message, or null; notes says what changed (for the history).</summary>
     private static string? Apply(SpadeItem k, ItemRequest r, List<(string Email, string Name)> people, bool isNew, List<string> notes)
@@ -190,23 +212,30 @@ public static class SpadeEndpoints
             {
                 var was = k.OwnerName.Length > 0 ? k.OwnerName : "nobody";
                 k.Owner = o.Value.Email; k.OwnerName = o.Value.Name;
-                if (!isNew) notes.Add($"Owner changed from {was} to {(o.Value.Name.Length > 0 ? o.Value.Name : "nobody")} by {{by}}" + (k.Su.VerBy.Length > 0 || k.Pl?.VerBy.Length > 0 ? ": needs verifying again" : ""));
+                if (!isNew) notes.Add($"To be verified by {(o.Value.Name.Length > 0 ? o.Value.Name : "nobody")} (was {was}), set by {{by}}" + (k.Su.VerBy.Length > 0 || k.Pl?.VerBy.Length > 0 ? ": needs verifying again" : ""));
             }
         }
-        string? stage(string key, StageRequest? s, SpadeStage st)
+        // the stage: a new entry takes the one it names; an entry moved to the other stage takes its positions with it
+        var key = StageKey(k);
+        if (isNew || r.Stage != null)
         {
-            if (s == null) return null;
-            var label = StageName(key);
-            if (s.Req != null) { var v = Pos(k.Type, s.Req); if (v == null) return $"{label}required position must be {string.Join(" or ", PositionsOf(k.Type))}"; if (v != st.Req) { st.Req = v; st.VerBy = ""; st.VerName = ""; st.VerAt = null; st.VerAdmin = false; if (!isNew) notes.Add($"{label}Required position changed to {v} by {{by}}: verify again"); } }
-            if (s.Field != null) { var v = Pos(k.Type, s.Field); if (v == null) return $"{label}field position must be {string.Join(" or ", PositionsOf(k.Type))}"; if (v != st.Field) { st.Field = v; st.VerBy = ""; st.VerName = ""; st.VerAt = null; st.VerAdmin = false; if (!isNew) notes.Add($"{label}Field position set to {v}"); } }
-            return null;
+            var want = isNew ? StageOfNew(r) : StageIn(r.Stage);
+            if (want == null) return "Stage must be Pre-Startup or Post-Startup";
+            if (want != key || isNew)
+            {
+                var moved = isNew ? new SpadeStage() : PosOf(k);
+                if (want == "pl") { k.Pl = moved; k.Su = new SpadeStage(); } else { k.Su = moved; k.Pl = null; }
+                if (!isNew) notes.Add($"Moved to {StageLabel(want)} by {{by}}");
+                key = want;
+            }
         }
-        if (stage("su", r.Su, k.Su) is { } e1) return e1;
-        if (r.NoPl == true && k.Pl != null) { k.Pl = null; if (!isNew) notes.Add("Removed from \"After first loading\""); }
-        else if (r.Pl != null)
+        k.Stage = key;
+        var sr = key == "pl" ? r.Pl ?? r.Su : r.Su ?? r.Pl;
+        if (sr != null)
         {
-            if (k.Pl == null) { k.Pl = new SpadeStage { Field = k.Su.Field }; if (!isNew) notes.Add("Added to \"After first loading\""); }
-            if (stage("pl", r.Pl, k.Pl) is { } e2) return e2;
+            var st = PosOf(k);
+            if (sr.Req != null) { var v = Pos(k.Type, sr.Req); if (v == null) return $"The required position must be {string.Join(" or ", PositionsOf(k.Type))}"; if (v != st.Req) { st.Req = v; st.VerBy = ""; st.VerName = ""; st.VerAt = null; st.VerAdmin = false; if (!isNew) notes.Add($"Required position changed to {v} by {{by}}: verify again"); } }
+            if (sr.Field != null) { var v = Pos(k.Type, sr.Field); if (v == null) return $"The field position must be {string.Join(" or ", PositionsOf(k.Type))}"; if (v != st.Field) { st.Field = v; st.VerBy = ""; st.VerName = ""; st.VerAt = null; st.VerAdmin = false; if (!isNew) notes.Add($"Field position set to {v}"); } }
         }
         if (r.Links != null)
         {
@@ -245,7 +274,7 @@ public static class SpadeEndpoints
             var k = new SpadeItem { Id = Guid.NewGuid().ToString("N"), WorkspaceId = ws, CreatedBy = c.Email };
             var err = Apply(k, req, await PeopleAsync(db), true, new()); if (err != null) return Bad(err);
             if (k.Ref.Length == 0) return Bad("Give it a reference number");
-            if (await db.SpadeItems.Find(x => x.WorkspaceId == ws && !x.Deleted && x.Ref == k.Ref).AnyAsync()) return Bad($"{k.Ref} is already on the list");
+            if (await TakenAsync(db, ws, k.Ref, k.Stage, null)) return Bad($"{k.Ref} is already in {StageLabel(k.Stage)}");
             await db.SpadeItems.InsertOneAsync(k);
             var e = await LogAsync(db, ws, k.Id, c, "sys", $"Added by {c.Name}");
             await access.AuditAsync(http.User, ws, "spades.add", k.Ref);
@@ -257,9 +286,9 @@ public static class SpadeEndpoints
             var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can edit items");
             var k = await db.SpadeItems.Find(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted).FirstOrDefaultAsync();
             if (k == null) return Results.NotFound(new { message = "That item is no longer on the list" });
-            var was = k.Ref; var notes = new List<string>();
+            var was = k.Ref; var wasStage = StageKey(k); var notes = new List<string>();
             var err = Apply(k, req, await PeopleAsync(db), false, notes); if (err != null) return Bad(err);
-            if (k.Ref != was && await db.SpadeItems.Find(x => x.WorkspaceId == ws && !x.Deleted && x.Ref == k.Ref && x.Id != id).AnyAsync()) return Bad($"{k.Ref} is already on the list");
+            if ((k.Ref != was || k.Stage != wasStage) && await TakenAsync(db, ws, k.Ref, k.Stage, id)) return Bad($"{k.Ref} is already in {StageLabel(k.Stage)}");
             if (notes.Count == 0) return Results.Ok(new { item = Dto(k), events = Array.Empty<object>() });
             await db.SpadeItems.ReplaceOneAsync(x => x.Id == id, k);
             var evs = new List<SpadeEvent>();
@@ -268,14 +297,14 @@ public static class SpadeEndpoints
             return Results.Ok(new { item = Dto(k), events = evs.Select(Dto) });
         });
 
-        // the field position: the owner or an administrator. verify = they confirm they saw it (only when it matches what is required)
+        // the field position (of the entry's one stage): the owner or an administrator. verify = they confirm they saw it (only when it matches what is required)
         g.MapPost("/{id}/field", async (string ws, string id, FieldRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
             var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
             var k = await db.SpadeItems.Find(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted).FirstOrDefaultAsync();
             if (k == null) return Results.NotFound(new { message = "That item is no longer on the list" });
             if (!CanSetField(c, k)) return No(k.OwnerName.Length > 0 ? $"Only {k.OwnerName} or an administrator can change {k.Ref}" : $"Only an administrator can change {k.Ref} until it has an owner");
-            var stage = req.Stage ?? "su"; var s = StageOf(k, stage); if (s == null) return Bad("Unknown stage");
+            var stage = StageKey(k); var s = PosOf(k); // an entry has one stage: the one sent (older screens) doesn't matter
             var v = Pos(k.Type, req.Field); if (string.IsNullOrEmpty(v)) return Bad($"The field position must be {string.Join(" or ", PositionsOf(k.Type))}");
             var verify = req.Verify == true;
             if (verify && v != s.Req) return Bad($"It can only be verified when it is {s.Req}, as required");
@@ -286,10 +315,9 @@ public static class SpadeEndpoints
             if (changed || verify) { s.VerBy = ""; s.VerName = ""; s.VerAt = null; s.VerAdmin = false; }
             if (verify) { s.VerBy = c.Email; s.VerName = c.Name; s.VerAt = DateTime.UtcNow; s.VerAdmin = c.Admin; }
             await db.SpadeItems.ReplaceOneAsync(x => x.Id == id, k);
-            var label = StageName(stage);
             evs.Add(await LogAsync(db, ws, id, c, "sys", changed
-                ? $"{label}Field position set to {v}{(verify ? " and verified in the field" : "")} by {c.Name}"
-                : $"{label}{v} verified in the field by {c.Name}"));
+                ? $"Field position set to {v}{(verify ? " and verified in the field" : "")} by {c.Name}"
+                : $"{v} verified in the field by {c.Name}"));
             await access.AuditAsync(http.User, ws, "spades.field", $"{k.Ref}: {stage} {v}{(verify ? " verified" : "")}");
             return Results.Ok(new { item = Dto(k), events = evs.Select(Dto) });
         });
@@ -335,24 +363,28 @@ public static class SpadeEndpoints
             if (rows.Length == 0) return Bad("Nothing to import");
             if (rows.Length > MaxImport) return Bad($"Import up to {MaxImport} items at a time");
             var people = await PeopleAsync(db);
-            var existing = (await db.SpadeItems.Find(x => x.WorkspaceId == ws && !x.Deleted).ToListAsync()).ToDictionary(x => x.Ref, StringComparer.OrdinalIgnoreCase);
+            // an entry is its stage and reference: the same reference in the other stage is a different entry
+            var existing = (await db.SpadeItems.Find(x => x.WorkspaceId == ws && !x.Deleted).ToListAsync())
+                .GroupBy(x => StageKey(x) + "\n" + x.Ref, StringComparer.OrdinalIgnoreCase).ToDictionary(x => x.Key, x => x.First(), StringComparer.OrdinalIgnoreCase);
             var errors = new List<string>(); var adds = new List<SpadeItem>(); var edits = new List<(SpadeItem K, List<string> N)>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (var i = 0; i < rows.Length; i++)
             {
                 var r = rows[i]; var reff = Clean(r.Ref, MaxRef).ToUpperInvariant();
                 if (reff.Length == 0) { errors.Add($"Row {i + 1}: no reference number"); continue; }
-                if (!seen.Add(reff)) { errors.Add($"Row {i + 1}: {reff} is in the list twice"); continue; }
-                if (existing.TryGetValue(reff, out var k))
+                var rs = StageOfNew(r);
+                if (rs == null) { errors.Add($"Row {i + 1}: the stage must be Pre-Startup or Post-Startup"); continue; }
+                if (!seen.Add(rs + "\n" + reff)) { errors.Add($"Row {i + 1}: {reff} is in the {StageLabel(rs)} list twice"); continue; }
+                if (existing.TryGetValue(rs + "\n" + reff, out var k))
                 {
                     var notes = new List<string>();
-                    var err = Apply(k, r with { Ref = null }, people, false, notes);
+                    var err = Apply(k, r with { Ref = null, Stage = null }, people, false, notes);
                     if (err != null) errors.Add($"{reff}: {err}"); else if (notes.Count > 0) edits.Add((k, notes));
                 }
                 else
                 {
                     var n = new SpadeItem { Id = Guid.NewGuid().ToString("N"), WorkspaceId = ws, CreatedBy = c.Email };
-                    var err = Apply(n, r with { Ref = reff }, people, true, new());
+                    var err = Apply(n, r with { Ref = reff, Stage = rs }, people, true, new());
                     if (err != null) errors.Add($"{reff}: {err}"); else adds.Add(n);
                 }
             }
@@ -384,7 +416,7 @@ public static class SpadeEndpoints
             var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can restore items");
             var k = await db.SpadeItems.Find(x => x.Id == id && x.WorkspaceId == ws && x.Deleted).FirstOrDefaultAsync();
             if (k == null) return Results.NotFound(new { message = "That item can't be restored" });
-            if (await db.SpadeItems.Find(x => x.WorkspaceId == ws && !x.Deleted && x.Ref == k.Ref).AnyAsync()) return Bad($"{k.Ref} is on the list again already");
+            if (await TakenAsync(db, ws, k.Ref, StageKey(k), k.Id)) return Bad($"{k.Ref} is in {StageLabel(StageKey(k))} again already");
             k = await db.SpadeItems.FindOneAndUpdateAsync(x => x.Id == id, Builders<SpadeItem>.Update.Set(x => x.Deleted, false),
                 new FindOneAndUpdateOptions<SpadeItem> { ReturnDocument = ReturnDocument.After });
             var e = await LogAsync(db, ws, id, c, "sys", $"Restored by {c.Name}");

@@ -31,6 +31,8 @@ public sealed class MongoStore
     public IMongoCollection<DryEvent> DryEvents => _db.GetCollection<DryEvent>("dryRunEvents");
     public IMongoCollection<SpadeItem> SpadeItems => _db.GetCollection<SpadeItem>("spadeItems");
     public IMongoCollection<SpadeEvent> SpadeEvents => _db.GetCollection<SpadeEvent>("spadeEvents");
+    public IMongoCollection<ValveItem> ValveItems => _db.GetCollection<ValveItem>("valveItems");
+    public IMongoCollection<ValveEvent> ValveEvents => _db.GetCollection<ValveEvent>("valveEvents");
     public IMongoCollection<Procedure> Procedures => _db.GetCollection<Procedure>("procedures");
     public IMongoCollection<ProcRun> ProcRuns => _db.GetCollection<ProcRun>("procRuns");
     public IMongoCollection<ProcCommentDoc> ProcComments => _db.GetCollection<ProcCommentDoc>("procComments");
@@ -93,6 +95,18 @@ public sealed class MongoStore
             Builders<SeqCounter>.Update.Inc(x => x.Seq, 1L),
             opts, ct);
         return doc.Seq;
+    }
+
+    /// <summary>n ids in one trip (a big import): the first of a block of n that nobody else gets.</summary>
+    public async Task<long> NextIdsAsync(string name, int n, CancellationToken ct = default)
+    {
+        if (n < 1) n = 1;
+        var opts = new FindOneAndUpdateOptions<SeqCounter> { IsUpsert = true, ReturnDocument = ReturnDocument.After };
+        var doc = await Counters.FindOneAndUpdateAsync(
+            Builders<SeqCounter>.Filter.Eq(x => x.Id, name),
+            Builders<SeqCounter>.Update.Inc(x => x.Seq, (long)n),
+            opts, ct);
+        return doc.Seq - n + 1;
     }
 
     /// <summary>Only the version, when and by whom: what the 30-second check needs, without reading the document (1 Jan, speed).</summary>

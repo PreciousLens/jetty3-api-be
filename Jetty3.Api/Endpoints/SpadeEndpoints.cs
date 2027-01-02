@@ -35,9 +35,9 @@ public static class SpadeEndpoints
     private const long MaxFileBytes = 15L * 1024 * 1024;
     private static int _indexes;
 
-    private sealed record Ctx(string Role, bool Admin, string Email, string Name);
+    internal sealed record Ctx(string Role, bool Admin, string Email, string Name);
 
-    private static string Clean(string? s, int max) { s = Regex.Replace((s ?? "").Trim(), @"[ \t]+", " "); return s.Length > max ? s[..max] : s; }
+    internal static string Clean(string? s, int max) { s = Regex.Replace((s ?? "").Trim(), @"[ \t]+", " "); return s.Length > max ? s[..max] : s; }
     private static IResult No(string msg) => Results.Json(new { message = msg }, statusCode: 403);
     private static IResult Bad(string msg) => Results.BadRequest(new { message = msg });
 
@@ -53,7 +53,7 @@ public static class SpadeEndpoints
     }
 
     /// <summary>null = no access: not in the workspace, Procedures not open to them yet, or the module is off (an administrator may still look).</summary>
-    private static async Task<Ctx?> CtxAsync(MongoStore db, AccessService access, ClaimsPrincipal user, string ws)
+    internal static async Task<Ctx?> CtxAsync(MongoStore db, AccessService access, ClaimsPrincipal user, string ws)
     {
         var role = await access.RoleInAsync(user, ws);
         if (role == null) return null;
@@ -67,7 +67,7 @@ public static class SpadeEndpoints
         return new Ctx(role, role == WsRoles.Admin, email, name);
     }
 
-    private static bool Same(string a, string b) => a.Length > 0 && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+    internal static bool Same(string a, string b) => a.Length > 0 && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     private static bool CanSetField(Ctx c, SpadeItem k) => c.Admin || Same(c.Email, k.Owner);
 
     /// <summary>gap, verified, reverify or unverified (the screen shows the same, from the same rule)</summary>
@@ -120,7 +120,7 @@ public static class SpadeEndpoints
         return e;
     }
 
-    private static async Task<List<DryFile>?> FilesAsync(MongoStore db, Ctx c, string[]? ids)
+    internal static async Task<List<DryFile>?> FilesAsync(MongoStore db, Ctx c, string[]? ids)
     {
         var want = (ids ?? Array.Empty<string>()).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct().ToList();
         if (want.Count == 0) return new();
@@ -131,7 +131,7 @@ public static class SpadeEndpoints
     }
 
     /// <summary>People who can own an item: everyone with an account (not suspended, not the Procedures test accounts).</summary>
-    private static async Task<List<(string Email, string Name)>> PeopleAsync(MongoStore db)
+    internal static async Task<List<(string Email, string Name)>> PeopleAsync(MongoStore db)
     {
         var rows = await db.Users.Find(x => x.Status != "suspended").Project(x => new { x.Email, x.DisplayName }).ToListAsync();
         return rows.Where(x => !TestAccounts.IsTest(x.Email) && !string.IsNullOrWhiteSpace(x.Email))
@@ -140,7 +140,7 @@ public static class SpadeEndpoints
     }
 
     /// <summary>An owner given as an email, or (from an import) as a name: the matching account, or null if there isn't one. "" = nobody.</summary>
-    private static (string Email, string Name)? OwnerOf(string? s, List<(string Email, string Name)> people)
+    internal static (string Email, string Name)? OwnerOf(string? s, List<(string Email, string Name)> people)
     {
         var o = Clean(s, MaxShort);
         if (o.Length == 0) return ("", "");
@@ -180,7 +180,7 @@ public static class SpadeEndpoints
     }
 
     /// <summary>a history line: "… by {by}: …" puts the name before the colon; otherwise it goes at the end</summary>
-    private static string By(string note, string name) => note.Contains("{by}") ? note.Replace("{by}", name) : $"{note} by {name}";
+    internal static string By(string note, string name) => note.Contains("{by}") ? note.Replace("{by}", name) : $"{note} by {name}";
 
 
     /// <summary>Applies an add, edit or import row to an item. Returns an error message, or null; notes says what changed (for the history).</summary>

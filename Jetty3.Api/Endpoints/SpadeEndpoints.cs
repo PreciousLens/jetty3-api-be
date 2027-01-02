@@ -28,7 +28,7 @@ public static class SpadeEndpoints
     public record VerifyRequest(string? Stage);
     public record CommentRequest(string? Text, string[]? Files);
     public record ImportRequest(ItemRequest[]? Items);
-    public record MarkRow(string? Id, int? Page, double[]? Rect);
+    public record MarkRow(string? Id, int? Page, double[]? Rect, bool? Hand = null);
     public record MarksRequest(string? File, MarkRow[]? Marks);
 
     private const int MaxRef = 40, MaxShort = 120, MaxLoc = 300, MaxNotes = 4000, MaxComment = 4000, MaxFiles = 6, MaxLinks = 20, MaxImport = 2000;
@@ -106,7 +106,7 @@ public static class SpadeEndpoints
         id = k.Id, @ref = k.Ref, stage = StageKey(k), type = k.Type, line = k.Line, loc = k.Location, pefs = k.Pefs, tie = k.TieIn, tieD = k.TieInDesc,
         ins = k.Insulation, swing = k.SwingBack, notes = k.Notes, owner = k.Owner, ownerName = k.OwnerName,
         su = StageDto(k, k.Su), pl = k.Pl == null ? null : StageDto(k, k.Pl), links = k.Links.Select(l => new { name = l.Name, url = l.Url }),
-        mark = k.Mark == null ? null : new { file = k.Mark.File, name = k.Mark.Name, page = k.Mark.Page, rect = k.Mark.Rect },
+        mark = k.Mark == null ? null : new { file = k.Mark.File, name = k.Mark.Name, page = k.Mark.Page, rect = k.Mark.Rect, hand = k.Mark.Hand },
     };
     private static object Dto(SpadeEvent e) => new
     {
@@ -436,11 +436,11 @@ public static class SpadeEndpoints
             foreach (var r in rows)
             {
                 var k = items.FirstOrDefault(x => x.Id == r.Id!.Trim()); if (k == null || changed.Contains(k)) continue;
-                var m = (r.Page ?? 0) > 0 ? new SpadeMark { File = fileId, Name = fileName, Page = r.Page!.Value, Rect = r.Rect!.Select(v => Math.Round(v, 1)).ToArray() } : null;
-                if (m == null ? k.Mark == null : k.Mark != null && k.Mark.File == m.File && k.Mark.Page == m.Page && k.Mark.Rect.SequenceEqual(m.Rect)) continue;
+                var m = (r.Page ?? 0) > 0 ? new SpadeMark { File = fileId, Name = fileName, Page = r.Page!.Value, Rect = r.Rect!.Select(v => Math.Round(v, 1)).ToArray(), Hand = r.Hand == true } : null;
+                if (m == null ? k.Mark == null : k.Mark != null && k.Mark.File == m.File && k.Mark.Page == m.Page && k.Mark.Rect.SequenceEqual(m.Rect) && k.Mark.Hand == m.Hand) continue;
                 k.Mark = m;
                 await db.SpadeItems.UpdateOneAsync(x => x.Id == k.Id, Builders<SpadeItem>.Update.Set(x => x.Mark, m));
-                evs.Add(await LogAsync(db, ws, k.Id, c, "sys", m == null ? $"Location on the P&ID mark-up removed by {c.Name}" : $"Located on the P&ID mark-up ({m.Name}, page {m.Page}) by {c.Name}"));
+                evs.Add(await LogAsync(db, ws, k.Id, c, "sys", m == null ? $"Location on the P&ID mark-up removed by {c.Name}" : m.Hand ? $"Ring moved on the P&ID mark-up ({m.Name}, page {m.Page}) by {c.Name}" : $"Located on the P&ID mark-up ({m.Name}, page {m.Page}) by {c.Name}"));
                 changed.Add(k);
             }
             if (changed.Count > 0) await access.AuditAsync(http.User, ws, "spades.marks", $"{changed.Count} located on the P&ID mark-up");

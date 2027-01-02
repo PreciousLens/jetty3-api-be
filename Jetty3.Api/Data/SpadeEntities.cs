@@ -26,6 +26,8 @@ public class SpadeMark
     [BsonElement("name")] public string Name { get; set; } = "";
     [BsonElement("page")] public int Page { get; set; }
     [BsonElement("rect")] public double[] Rect { get; set; } = Array.Empty<double>();
+    /// <summary>2 Jan: placed by hand (an administrator moved or resized the ring on the sheet); "Re-locate" leaves it where it is</summary>
+    [BsonElement("hand"), BsonIgnoreIfDefault] public bool Hand { get; set; }
 }
 
 public class SpadeLink

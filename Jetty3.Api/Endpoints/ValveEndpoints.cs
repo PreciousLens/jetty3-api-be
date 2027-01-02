@@ -24,7 +24,7 @@ public static class ValveEndpoints
         string? Field, string? FieldMode, string? Owner, string? Notes);
     public record ValveFieldRequest(string? Field, string? FieldMode, bool? Verify);
     public record ValveImportRequest(ValveRequest[]? Items);
-    public record ValveMarkRow(string? Id, string? File, int? Page, double[]? Rect);
+    public record ValveMarkRow(string? Id, string? File, int? Page, double[]? Rect, bool? Hand = null);
     public record ValveMarksRequest(string? File, ValveMarkRow[]? Marks);
 
     private const int MaxTag = 60, MaxShort = 120, MaxLoc = 400, MaxNotes = 4000, MaxComment = 4000, MaxImport = 3000;
@@ -72,7 +72,7 @@ public static class ValveEndpoints
         req = v.Req, reqMode = v.ReqMode, field = v.Field, fieldMode = v.FieldMode,
         verBy = v.VerName, verAt = v.VerAt, verAdmin = v.VerAdmin, verOwner = Same(v.VerBy, v.Owner),
         owner = v.Owner, ownerName = v.OwnerName, notes = v.Notes,
-        mark = v.Mark == null ? null : new { file = v.Mark.File, name = v.Mark.Name, page = v.Mark.Page, rect = v.Mark.Rect },
+        mark = v.Mark == null ? null : new { file = v.Mark.File, name = v.Mark.Name, page = v.Mark.Page, rect = v.Mark.Rect, hand = v.Mark.Hand },
     };
     private static object Dto(ValveEvent e) => new
     {
@@ -309,11 +309,11 @@ public static class ValveEndpoints
             {
                 var v = items.FirstOrDefault(x => x.Id == r.Id!.Trim()); if (v == null || changed.Contains(v)) continue;
                 var fid = (r.File ?? req.File ?? "").Trim();
-                var m = (r.Page ?? 0) > 0 ? new SpadeMark { File = fid, Name = names[fid], Page = r.Page!.Value, Rect = r.Rect!.Select(x => Math.Round(x, 1)).ToArray() } : null;
-                if (m == null ? v.Mark == null : v.Mark != null && v.Mark.File == m.File && v.Mark.Page == m.Page && v.Mark.Rect.SequenceEqual(m.Rect)) continue;
+                var m = (r.Page ?? 0) > 0 ? new SpadeMark { File = fid, Name = names[fid], Page = r.Page!.Value, Rect = r.Rect!.Select(x => Math.Round(x, 1)).ToArray(), Hand = r.Hand == true } : null;
+                if (m == null ? v.Mark == null : v.Mark != null && v.Mark.File == m.File && v.Mark.Page == m.Page && v.Mark.Rect.SequenceEqual(m.Rect) && v.Mark.Hand == m.Hand) continue;
                 v.Mark = m;
                 changed.Add(v);
-                texts.Add(m == null ? $"Location on the P&ID mark-up removed by {c.Name}" : $"Located on the P&ID mark-up ({m.Name}, page {m.Page}) by {c.Name}");
+                texts.Add(m == null ? $"Location on the P&ID mark-up removed by {c.Name}" : m.Hand ? $"Ring moved on the P&ID mark-up ({m.Name}, page {m.Page}) by {c.Name}" : $"Located on the P&ID mark-up ({m.Name}, page {m.Page}) by {c.Name}");
             }
             var evs = new List<ValveEvent>();
             if (changed.Count > 0)

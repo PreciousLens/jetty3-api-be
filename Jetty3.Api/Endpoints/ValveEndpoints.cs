@@ -139,7 +139,7 @@ public static class ValveEndpoints
 
         g.MapPost("", async (string ws, ValveRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can add valves");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can add valves");
             var last = await db.ValveItems.Find(x => x.WorkspaceId == ws).SortByDescending(x => x.Seq).Project(x => x.Seq).FirstOrDefaultAsync();
             var v = new ValveItem { Id = Guid.NewGuid().ToString("N"), WorkspaceId = ws, CreatedBy = c.Email, Seq = last + 1 };
             var err = Apply(v, req, await PeopleAsync(db), true, new()); if (err != null) return Bad(err);
@@ -152,7 +152,7 @@ public static class ValveEndpoints
 
         g.MapPut("/{id}", async (string ws, string id, ValveRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can edit valves");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can edit valves");
             var v = await db.ValveItems.Find(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted).FirstOrDefaultAsync();
             if (v == null) return Results.NotFound(new { message = "That valve is no longer on the list" });
             var notes = new List<string>();
@@ -171,7 +171,7 @@ public static class ValveEndpoints
             var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
             var v = await db.ValveItems.Find(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted).FirstOrDefaultAsync();
             if (v == null) return Results.NotFound(new { message = "That valve is no longer on the list" });
-            if (!c.Admin && !Same(c.Email, v.Owner)) return No(v.OwnerName.Length > 0 ? $"Only {v.OwnerName} or an administrator can change {v.Tag}" : $"Only an administrator can change {v.Tag} until someone is picked to verify it");
+            if (!c.Admin && !Same(c.Email, v.Owner)) return No(v.OwnerName.Length > 0 ? $"Only {v.OwnerName} or an administrator can change {v.Tag}" : $"Only an administrator or a workspace owner can change {v.Tag} until someone is picked to verify it");
             var field = req.Field == null ? v.Field : PosOf(req.Field);
             var mode = req.FieldMode == null ? v.FieldMode : ModeOf(req.FieldMode);
             if (mode == null) return Bad("The field mode must be Auto or Manual");
@@ -228,7 +228,7 @@ public static class ValveEndpoints
         // details updated. Field positions and verifications already recorded stay unless the row gives a different field position.
         g.MapPost("/import", async (string ws, ValveImportRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can import valves");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can import valves");
             var rows = req.Items ?? Array.Empty<ValveRequest>();
             if (rows.Length == 0) return Bad("Nothing to import");
             if (rows.Length > MaxImport) return Bad($"Import up to {MaxImport} valves at a time");
@@ -282,7 +282,7 @@ public static class ValveEndpoints
         // points). Each row may name its own file (File on the request is the default). A row with no page clears that valve's location.
         g.MapPost("/marks", async (string ws, ValveMarksRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can say where valves are on the P&ID");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can say where valves are on the P&ID");
             var rows = req.Marks ?? Array.Empty<ValveMarkRow>();
             if (rows.Length == 0) return Bad("Nothing to save");
             if (rows.Length > MaxImport) return Bad($"Up to {MaxImport} valves at a time");
@@ -332,7 +332,7 @@ public static class ValveEndpoints
         // delete keeps the record (deleted = true) so Undo can bring it back
         g.MapDelete("/{id}", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can delete valves");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can delete valves");
             var v = await db.ValveItems.FindOneAndUpdateAsync(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted, Builders<ValveItem>.Update.Set(x => x.Deleted, true));
             if (v == null) return Results.NoContent();
             await LogAsync(db, ws, id, c, "sys", $"Deleted by {c.Name}");
@@ -342,7 +342,7 @@ public static class ValveEndpoints
 
         g.MapPost("/{id}/restore", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can restore valves");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can restore valves");
             var v = await db.ValveItems.FindOneAndUpdateAsync(x => x.Id == id && x.WorkspaceId == ws && x.Deleted, Builders<ValveItem>.Update.Set(x => x.Deleted, false),
                 new FindOneAndUpdateOptions<ValveItem> { ReturnDocument = ReturnDocument.After });
             if (v == null) return Results.NotFound(new { message = "That valve can't be restored" });

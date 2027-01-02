@@ -64,7 +64,9 @@ public static class SpadeEndpoints
         var (dirName, _) = PersonName.Tidy(me?.DisplayName);
         var name = dirName.Length > 0 ? dirName : PersonName.Tidy(user.DisplayName()).Name;
         if (name.Length == 0 || name.Contains('@')) name = AccessEndpoints.NameFromEmail(email);
-        return new Ctx(role, role == WsRoles.Admin, email, name);
+        // 2 Jan (user): a workspace owner can do everything an administrator can on Spades & Blinds and Valve Line-up
+        // (add, edit, import, place on the P&ID, delete, restore, set the field position and verify any item)
+        return new Ctx(role, WsRoles.CanManage(role), email, name);
     }
 
     internal static bool Same(string a, string b) => a.Length > 0 && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
@@ -274,7 +276,7 @@ public static class SpadeEndpoints
 
         g.MapPost("", async (string ws, ItemRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can add items");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can add items");
             var k = new SpadeItem { Id = Guid.NewGuid().ToString("N"), WorkspaceId = ws, CreatedBy = c.Email };
             var err = Apply(k, req, await PeopleAsync(db), true, new()); if (err != null) return Bad(err);
             if (k.Ref.Length == 0) return Bad("Give it a reference number");
@@ -287,7 +289,7 @@ public static class SpadeEndpoints
 
         g.MapPut("/{id}", async (string ws, string id, ItemRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can edit items");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can edit items");
             var k = await db.SpadeItems.Find(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted).FirstOrDefaultAsync();
             if (k == null) return Results.NotFound(new { message = "That item is no longer on the list" });
             var was = k.Ref; var wasStage = StageKey(k); var notes = new List<string>();
@@ -308,7 +310,7 @@ public static class SpadeEndpoints
             var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
             var k = await db.SpadeItems.Find(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted).FirstOrDefaultAsync();
             if (k == null) return Results.NotFound(new { message = "That item is no longer on the list" });
-            if (!CanSetField(c, k)) return No(k.OwnerName.Length > 0 ? $"Only {k.OwnerName} or an administrator can change {k.Ref}" : $"Only an administrator can change {k.Ref} until it has an owner");
+            if (!CanSetField(c, k)) return No(k.OwnerName.Length > 0 ? $"Only {k.OwnerName}, an administrator or a workspace owner can change {k.Ref}" : $"Only an administrator or a workspace owner can change {k.Ref} until it has an owner");
             var stage = StageKey(k); var s = PosOf(k); // an entry has one stage: the one sent (older screens) doesn't matter
             var v = Pos(k.Type, req.Field); if (v == null) return Bad($"The field position must be {string.Join(" or ", PositionsOf(k.Type))}");
             var verify = req.Verify == true;
@@ -364,7 +366,7 @@ public static class SpadeEndpoints
         // (field positions and verifications already recorded stay unless the row gives a different field position)
         g.MapPost("/import", async (string ws, ImportRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can import items");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can import items");
             var rows = req.Items ?? Array.Empty<ItemRequest>();
             if (rows.Length == 0) return Bad("Nothing to import");
             if (rows.Length > MaxImport) return Bad($"Import up to {MaxImport} items at a time");
@@ -411,7 +413,7 @@ public static class SpadeEndpoints
         // that item's location. Administrators only; each change is in the item's history.
         g.MapPost("/marks", async (string ws, MarksRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can say where items are on the P&ID");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can say where items are on the P&ID");
             var rows = req.Marks ?? Array.Empty<MarkRow>();
             if (rows.Length == 0) return Bad("Nothing to save");
             if (rows.Length > MaxImport) return Bad($"Up to {MaxImport} items at a time");
@@ -450,7 +452,7 @@ public static class SpadeEndpoints
         // delete keeps the record (deleted = true) so Undo can bring it back
         g.MapDelete("/{id}", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can delete items");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can delete items");
             var k = await db.SpadeItems.FindOneAndUpdateAsync(x => x.Id == id && x.WorkspaceId == ws && !x.Deleted, Builders<SpadeItem>.Update.Set(x => x.Deleted, true));
             if (k == null) return Results.NoContent();
             await LogAsync(db, ws, id, c, "sys", $"Deleted by {c.Name}");
@@ -460,7 +462,7 @@ public static class SpadeEndpoints
 
         g.MapPost("/{id}/restore", async (string ws, string id, MongoStore db, AccessService access, HttpContext http) =>
         {
-            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator can restore items");
+            var c = await CtxAsync(db, access, http.User, ws); if (c == null || !c.Admin) return No("Only an administrator or a workspace owner can restore items");
             var k = await db.SpadeItems.Find(x => x.Id == id && x.WorkspaceId == ws && x.Deleted).FirstOrDefaultAsync();
             if (k == null) return Results.NotFound(new { message = "That item can't be restored" });
             if (await TakenAsync(db, ws, k.Ref, StageKey(k), k.Id)) return Bad($"{k.Ref} is in {StageLabel(StageKey(k))} again already");

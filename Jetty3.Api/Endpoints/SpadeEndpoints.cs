@@ -70,9 +70,10 @@ public static class SpadeEndpoints
     internal static bool Same(string a, string b) => a.Length > 0 && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     private static bool CanSetField(Ctx c, SpadeItem k) => c.Admin || Same(c.Email, k.Owner);
 
-    /// <summary>gap, verified, reverify or unverified (the screen shows the same, from the same rule)</summary>
+    /// <summary>gap, verified, reverify or unverified (the screen shows the same, from the same rule). No required position
+    /// (2 Jan: "Not set", not known yet) is a gap: there is nothing to verify against.</summary>
     public static string StatusOf(SpadeItem k, SpadeStage s) =>
-        s.Req != s.Field ? "gap" : s.VerBy.Length == 0 ? "unverified" : (s.VerAdmin || Same(s.VerBy, k.Owner)) ? "verified" : "reverify";
+        s.Req.Length == 0 || s.Req != s.Field ? "gap" : s.VerBy.Length == 0 ? "unverified" : (s.VerAdmin || Same(s.VerBy, k.Owner)) ? "verified" : "reverify";
 
     /// <summary>"su" Pre-Startup or "pl" Post-Startup. An entry saved before 1 Jan has no stage: Post-Startup if it only has
     /// Post-Startup positions, otherwise Pre-Startup.</summary>
@@ -237,8 +238,8 @@ public static class SpadeEndpoints
         if (sr != null)
         {
             var st = PosOf(k);
-            if (sr.Req != null) { var v = Pos(k.Type, sr.Req); if (v == null) return $"The required position must be {string.Join(" or ", PositionsOf(k.Type))}"; if (v != st.Req) { st.Req = v; st.VerBy = ""; st.VerName = ""; st.VerAt = null; st.VerAdmin = false; if (!isNew) notes.Add($"Required position changed to {v} by {{by}}: verify again"); } }
-            if (sr.Field != null) { var v = Pos(k.Type, sr.Field); if (v == null) return $"The field position must be {string.Join(" or ", PositionsOf(k.Type))}"; if (v != st.Field) { st.Field = v; st.VerBy = ""; st.VerName = ""; st.VerAt = null; st.VerAdmin = false; if (!isNew) notes.Add($"Field position set to {v}"); } }
+            if (sr.Req != null) { var v = Pos(k.Type, sr.Req); if (v == null) return $"The required position must be {string.Join(" or ", PositionsOf(k.Type))}"; if (v != st.Req) { st.Req = v; st.VerBy = ""; st.VerName = ""; st.VerAt = null; st.VerAdmin = false; if (!isNew) notes.Add(v.Length == 0 ? "Required position cleared by {by}" : $"Required position changed to {v} by {{by}}: verify again"); } }
+            if (sr.Field != null) { var v = Pos(k.Type, sr.Field); if (v == null) return $"The field position must be {string.Join(" or ", PositionsOf(k.Type))}"; if (v != st.Field) { st.Field = v; st.VerBy = ""; st.VerName = ""; st.VerAt = null; st.VerAdmin = false; if (!isNew) notes.Add(v.Length == 0 ? "Field position cleared" : $"Field position set to {v}"); } }
         }
         if (r.Links != null)
         {

@@ -96,7 +96,8 @@ public static partial class ProcedureEndpoints
     private static async Task<HashSet<string>> PermsAsync(MongoStore db, string role, string ws)
     {
         var perms = new HashSet<string>();
-        if (role == WsRoles.Admin) { perms.Add("admin"); foreach (var p in PermNames) perms.Add(p); return perms; }
+        // 2 Jan (user): a workspace owner can do everything an administrator can in Procedures too
+        if (role == WsRoles.Admin || role == WsRoles.Owner) { perms.Add("admin"); foreach (var p in PermNames) perms.Add(p); return perms; }
         var rows = await db.Permissions.Find(x => x.Role == role && (x.Scope == ws || x.Scope == "*") && x.Permission.StartsWith("proc.")).ToListAsync();
         foreach (var p in PermNames)
         {
@@ -231,7 +232,7 @@ public static partial class ProcedureEndpoints
         // who can be put on the crew: only worked out for someone about to start a run. Every member of the workspace (30 Dec:
         // nobody could be chosen while nobody was tagged); the step-role tags only put people first in the picker.
         var startable = p.Status == "approved" && (c.Can("release") || c.Can("verify")) && r?.State is not ("running" or "paused" or "complete");
-        var pick = !startable ? null : (await MembersAsync(db, c.Ws, withTest: c.Can("admin"))).Select(m => (m, t: tags.FirstOrDefault(t => Same(t.Email, m.Email))))
+        var pick = !startable ? null : (await MembersAsync(db, c.Ws, withTest: c.Role == WsRoles.Admin /* the test accounts stay with app administrators */)).Select(m => (m, t: tags.FirstOrDefault(t => Same(t.Email, m.Email))))
             .Select(x => new { name = x.m.Name, email = x.m.Email, pos = x.m.Pos.Length > 0 ? x.m.Pos : null, roles = x.t?.Roles ?? new List<string>(), perform = x.m.Perform, verify = x.m.Verify }).ToList();
         return new
         {
@@ -443,7 +444,7 @@ public static partial class ProcedureEndpoints
             var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Procedures aren't available to you in this workspace.");
             if (!c.Can("write")) return No("You can't create procedures in this workspace.");
             http.Response.Headers["Cache-Control"] = "no-store";
-            return Results.Ok(new { people = (await MembersAsync(db, ws, withTest: c.Can("admin"), everyone: true)).Select(m => new { name = m.Name, email = m.Email, pos = m.Pos.Length > 0 ? m.Pos : null, review = m.Review, approve = m.Approve, role = m.Role, access = m.Access }), oneCanReviewAndApprove = false });
+            return Results.Ok(new { people = (await MembersAsync(db, ws, withTest: c.Role == WsRoles.Admin /* the test accounts stay with app administrators */, everyone: true)).Select(m => new { name = m.Name, email = m.Email, pos = m.Pos.Length > 0 ? m.Pos : null, review = m.Review, approve = m.Approve, role = m.Role, access = m.Access }), oneCanReviewAndApprove = false });
         });
 
         g.MapPost("", (string ws, NewBody req, MongoStore db, AccessService access, HttpContext http) => CreateAsync(ws, req, db, access, http));

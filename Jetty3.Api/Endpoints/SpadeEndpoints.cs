@@ -300,7 +300,8 @@ public static class SpadeEndpoints
             return Results.Ok(new { item = Dto(k), events = evs.Select(Dto) });
         });
 
-        // the field position (of the entry's one stage): the owner or an administrator. verify = they confirm they saw it (only when it matches what is required)
+        // the field position (of the entry's one stage): the owner or an administrator. verify = they confirm they saw it (only when it matches what is required).
+        // An empty field position (Not set, 2 Jan) clears it and its verification.
         g.MapPost("/{id}/field", async (string ws, string id, FieldRequest req, MongoStore db, AccessService access, HttpContext http) =>
         {
             var c = await CtxAsync(db, access, http.User, ws); if (c == null) return No("Not allowed");
@@ -308,8 +309,9 @@ public static class SpadeEndpoints
             if (k == null) return Results.NotFound(new { message = "That item is no longer on the list" });
             if (!CanSetField(c, k)) return No(k.OwnerName.Length > 0 ? $"Only {k.OwnerName} or an administrator can change {k.Ref}" : $"Only an administrator can change {k.Ref} until it has an owner");
             var stage = StageKey(k); var s = PosOf(k); // an entry has one stage: the one sent (older screens) doesn't matter
-            var v = Pos(k.Type, req.Field); if (string.IsNullOrEmpty(v)) return Bad($"The field position must be {string.Join(" or ", PositionsOf(k.Type))}");
+            var v = Pos(k.Type, req.Field); if (v == null) return Bad($"The field position must be {string.Join(" or ", PositionsOf(k.Type))}");
             var verify = req.Verify == true;
+            if (verify && v.Length == 0) return Bad("Set the field position before verifying it");
             if (verify && v != s.Req) return Bad($"It can only be verified when it is {s.Req}, as required");
             var evs = new List<SpadeEvent>();
             if (v == s.Field && !verify) return Results.Ok(new { item = Dto(k), events = Array.Empty<object>() });
@@ -318,10 +320,10 @@ public static class SpadeEndpoints
             if (changed || verify) { s.VerBy = ""; s.VerName = ""; s.VerAt = null; s.VerAdmin = false; }
             if (verify) { s.VerBy = c.Email; s.VerName = c.Name; s.VerAt = DateTime.UtcNow; s.VerAdmin = c.Admin; }
             await db.SpadeItems.ReplaceOneAsync(x => x.Id == id, k);
-            evs.Add(await LogAsync(db, ws, id, c, "sys", changed
+            evs.Add(await LogAsync(db, ws, id, c, "sys", v.Length == 0 ? $"Field position cleared by {c.Name}" : changed
                 ? $"Field position set to {v}{(verify ? " and verified in the field" : "")} by {c.Name}"
                 : $"{v} verified in the field by {c.Name}"));
-            await access.AuditAsync(http.User, ws, "spades.field", $"{k.Ref}: {stage} {v}{(verify ? " verified" : "")}");
+            await access.AuditAsync(http.User, ws, "spades.field", $"{k.Ref}: {stage} {(v.Length == 0 ? "not set" : v)}{(verify ? " verified" : "")}");
             return Results.Ok(new { item = Dto(k), events = evs.Select(Dto) });
         });
 

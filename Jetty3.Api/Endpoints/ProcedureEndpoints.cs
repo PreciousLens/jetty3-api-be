@@ -200,6 +200,8 @@ public static partial class ProcedureEndpoints
     {
         @ref = s.Ref, section = s.Section, text = s.Text, role = s.Role,
         caution = s.Caution.Length > 0 ? s.Caution : null,
+        // the Information: the run view shows the drawing references written in it (P&ID and line number; 2 Jan)
+        info = s.Info.Length > 0 ? s.Info : null,
         reading = s.Reading == null ? null : new { label = s.Reading.Label, unit = s.Reading.Unit, min = s.Reading.Min, max = s.Reading.Max },
         photo = s.Photo, note = s.Note, verify = s.Verify, holdPoint = s.HoldPoint, free = s.Free,
         after = s.After.Length > 0 ? s.After : null, pid = s.Pid, flag = s.Flag.Length > 0 ? s.Flag : null,
